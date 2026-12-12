@@ -1,6 +1,6 @@
 [package]
 name = "onda"
-version = "0.2.5"
+version = "0.2.6"
 description = "Local, zero-cloud voice-to-text dictation with AI cleanup for Windows and macOS"
 authors = ["c3dn"]
 license = "MIT"

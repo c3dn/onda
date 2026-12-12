@@ -864,6 +864,16 @@ pub fn copy_text(text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn check_accessibility_permission() -> bool {
+    crate::paste::check_accessibility_permission()
+}
+
+#[tauri::command]
+pub fn request_accessibility_permission(open_settings: Option<bool>) -> bool {
+    crate::paste::request_accessibility_permission(open_settings.unwrap_or(true))
+}
+
+#[tauri::command]
 pub fn get_dictionary(state: State<'_, Arc<AppState>>) -> Vec<DictionaryTerm> {
     state.store.get_dictionary()
 }

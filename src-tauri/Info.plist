@@ -5,6 +5,8 @@
     <key>NSMicrophoneUsageDescription</key>
     <string>Onda uses your microphone for 100% local voice-to-text dictation. Audio never leaves your Mac.</string>
     <key>NSAccessibilityUsageDescription</key>
-    <string>Onda needs Accessibility access to paste transcribed text directly into your active application.</string>
+    <string>Onda benötigt Zugriff auf Bedienhilfen, um diktierten Text automatisch in die aktive App einzufügen.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Onda erkennt die aktuell aktive App, um den Schreibstil automatisch anzupassen.</string>
 </dict>
 </plist>

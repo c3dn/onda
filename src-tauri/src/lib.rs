@@ -15,13 +15,14 @@ mod updater;
 use audio::AudioManager;
 use commands::{
     add_dictionary_term, add_snippet, begin_dictation_flow, begin_session_flow_with_cue,
-    cancel_dictation, cancel_dictation_silent, check_for_updates, clear_history, copy_text,
-    delete_dictionary_term, delete_history_entry, delete_snippet, download_model_by_id,
-    finish_dictation_flow, get_config, get_dictionary, get_engine_status, get_hardware_info,
-    get_history, get_snippets, install_online_update, list_available_models, list_microphones,
-    pause_hotkeys, remove_model_by_id, restart_engines, run_all_in_one_setup, set_sandbox_mode,
-    start_dictation, start_mic_test, stop_dictation, stop_mic_test, test_provider_connection,
-    toggle_undo_ai_edit, update_config, AppState,
+    cancel_dictation, cancel_dictation_silent, check_accessibility_permission, check_for_updates,
+    clear_history, copy_text, delete_dictionary_term, delete_history_entry, delete_snippet,
+    download_model_by_id, finish_dictation_flow, get_config, get_dictionary, get_engine_status,
+    get_hardware_info, get_history, get_snippets, install_online_update, list_available_models,
+    list_microphones, pause_hotkeys, remove_model_by_id, request_accessibility_permission,
+    restart_engines, run_all_in_one_setup, set_sandbox_mode, start_dictation, start_mic_test,
+    stop_dictation, stop_mic_test, test_provider_connection, toggle_undo_ai_edit, update_config,
+    AppState,
 };
 use engine::EngineManager;
 use hotkey::{HotkeyEdge, HotkeyKind, HotkeyManager};
@@ -448,6 +449,8 @@ pub fn run() {
             delete_history_entry,
             clear_history,
             copy_text,
+            check_accessibility_permission,
+            request_accessibility_permission,
             get_dictionary,
             add_dictionary_term,
             delete_dictionary_term,

@@ -238,6 +238,30 @@ export function OnboardingWizard({
 
   // Step 3: Mic & Hotkey
   const [mics, setMics] = useState<string[]>([]);
+  const [accessibilityGranted, setAccessibilityGranted] = useState<boolean>(
+    hardware.os !== "macos",
+  );
+
+  useEffect(() => {
+    if (hardware.os !== "macos") return;
+    let active = true;
+    const refresh = () => {
+      ondaApi
+        .checkAccessibilityPermission()
+        .then((ok) => {
+          if (active) setAccessibilityGranted(ok);
+        })
+        .catch(() => {});
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    const interval = window.setInterval(refresh, 1500);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refresh);
+      window.clearInterval(interval);
+    };
+  }, [hardware.os, step]);
   const [micTesting, setMicTesting] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
   const [audioBars, setAudioBars] = useState<number[]>(Array.from({ length: 16 }, () => 0.16));
@@ -1287,10 +1311,68 @@ export function OnboardingWizard({
             </div>
 
             {hardware.os === "macos" && (
-              <p className="text-[12.5px] m-0 leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                <strong style={{ color: "var(--ink-primary)" }}>macOS Bedienungshilfen:</strong>{" "}
-                Erlaube Onda unter <em>Systemeinstellungen / Datenschutz / Bedienungshilfen</em>, damit Text direkt in aktive Apps eingefügt wird.
-              </p>
+              <div
+                className="p-4 rounded-[6px] border flex flex-wrap sm:flex-nowrap items-center justify-between gap-4"
+                style={{
+                  background: accessibilityGranted ? "var(--signal-ok-soft)" : "var(--bg-surface)",
+                  borderColor: accessibilityGranted
+                    ? "color-mix(in srgb, var(--signal-ok) 32%, transparent)"
+                    : "var(--border-subtle)",
+                }}
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2">
+                    <Lock
+                      size={14}
+                      strokeWidth={1.75}
+                      style={{
+                        color: accessibilityGranted ? "var(--signal-ok)" : "var(--accent)",
+                      }}
+                      aria-hidden="true"
+                    />
+                    <span className="text-[13.5px] font-medium">
+                      macOS Bedienhilfen (Automatisches Einfügen)
+                    </span>
+                    <span
+                      className="onda-tag rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-mono-num font-medium"
+                      style={
+                        accessibilityGranted
+                          ? {
+                              background: "var(--signal-ok-soft)",
+                              borderColor: "color-mix(in srgb, var(--signal-ok) 32%, transparent)",
+                              color: "var(--signal-ok)",
+                            }
+                          : {
+                              background: "var(--accent-soft)",
+                              borderColor: "color-mix(in srgb, var(--accent) 32%, transparent)",
+                              color: "var(--accent)",
+                            }
+                      }
+                    >
+                      {accessibilityGranted ? "Erteilt" : "Erforderlich"}
+                    </span>
+                  </div>
+                  <p className="text-[12px] m-0 leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
+                    {accessibilityGranted
+                      ? "Onda darf diktierten Text direkt per ⌘V in deine aktive App einfügen."
+                      : "Erlaube Onda unter Systemeinstellungen → Datenschutz & Sicherheit → Bedienhilfen, damit Text direkt in aktive Apps eingefügt wird."}
+                  </p>
+                </div>
+                {!accessibilityGranted && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      ondaApi
+                        .requestAccessibilityPermission(true)
+                        .then((ok) => setAccessibilityGranted(ok))
+                        .catch(() => {});
+                    }}
+                    className="onda-btn-primary h-8 px-3.5 rounded-[6px] text-[12.5px] shrink-0"
+                  >
+                    Bedienhilfen öffnen
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}

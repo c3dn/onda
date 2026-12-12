@@ -51,6 +51,9 @@ export const ondaApi = {
   deleteHistoryEntry: (id: string) => invoke<void>("delete_history_entry", { id }),
   clearHistory: () => invoke<void>("clear_history"),
   copyText: (text: string) => invoke<void>("copy_text", { text }),
+  checkAccessibilityPermission: () => invoke<boolean>("check_accessibility_permission"),
+  requestAccessibilityPermission: (openSettings = true) =>
+    invoke<boolean>("request_accessibility_permission", { openSettings }),
   getDictionary: () => invoke<DictionaryTerm[]>("get_dictionary"),
   addDictionaryTerm: (term: string, hint: string) =>
     invoke<DictionaryTerm>("add_dictionary_term", { term, hint }),

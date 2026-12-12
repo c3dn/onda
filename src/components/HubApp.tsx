@@ -359,6 +359,34 @@ export function HubApp({
   const [testingGroq, setTestingGroq] = useState(false);
   const [groqTestResult, setGroqTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
+  // macOS Accessibility permission (required for automatic Cmd+V paste)
+  const [accessibilityGranted, setAccessibilityGranted] = useState<boolean>(
+    hardware.os !== "macos",
+  );
+
+  useEffect(() => {
+    if (hardware.os !== "macos") return;
+    let active = true;
+    const refresh = () => {
+      ondaApi
+        .checkAccessibilityPermission()
+        .then((ok) => {
+          if (active) setAccessibilityGranted(ok);
+        })
+        .catch(() => {});
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    const interval = window.setInterval(() => {
+      if (!accessibilityGranted) refresh();
+    }, 2500);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refresh);
+      window.clearInterval(interval);
+    };
+  }, [hardware.os, accessibilityGranted]);
+
   // Accessible form field IDs
   const groqKeyId = useId();
   const openrouterKeyId = useId();
@@ -972,6 +1000,47 @@ export function HubApp({
           {/* TAB: VERLAUF (FLOW STREAM) */}
           {tab === "activity" && (
             <div className="flex-1 flex flex-col space-y-6">
+              {hardware.os === "macos" && !accessibilityGranted && (
+                <div
+                  role="status"
+                  className="px-4 py-3 rounded-[6px] border flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
+                  style={{
+                    background: "var(--bg-surface)",
+                    borderColor: "color-mix(in srgb, var(--accent) 34%, transparent)",
+                  }}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <AlertTriangle
+                      size={15}
+                      strokeWidth={1.75}
+                      className="shrink-0 mt-0.5"
+                      style={{ color: "var(--accent)" }}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-medium">
+                        macOS Bedienhilfen für automatisches Einfügen aktivieren
+                      </div>
+                      <p className="text-[12px] m-0 mt-0.5" style={{ color: "var(--ink-secondary)" }}>
+                        Ohne Freigabe kopiert Onda Text nur in die Zwischenablage (⌘V). Aktiviere Onda unter Systemeinstellungen → Datenschutz & Sicherheit → Bedienhilfen.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      ondaApi
+                        .requestAccessibilityPermission(true)
+                        .then((ok) => setAccessibilityGranted(ok))
+                        .catch(() => {});
+                    }}
+                    className="onda-btn-primary h-8 px-3.5 rounded-[6px] text-[12.5px] shrink-0"
+                  >
+                    Freigeben
+                  </button>
+                </div>
+              )}
+
               <header className="space-y-3 pb-6 onda-hairline-b">
                 <div className="flex flex-wrap items-end justify-between gap-5">
                   <div className="space-y-1.5">
@@ -2496,6 +2565,50 @@ export function HubApp({
                       />
                     )}
                   </SettingRow>
+
+                  {hardware.os === "macos" && (
+                    <SettingRow
+                      title="macOS Bedienhilfen (Einfügen)"
+                      description="Erlaubt Onda, diktierten Text per ⌘V automatisch in die aktive App einzufügen."
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="onda-tag rounded-[4px] px-2 py-0.5 text-[11px] font-mono-num font-medium"
+                          style={
+                            accessibilityGranted
+                              ? {
+                                  background: "var(--signal-ok-soft)",
+                                  borderColor:
+                                    "color-mix(in srgb, var(--signal-ok) 30%, transparent)",
+                                  color: "var(--signal-ok)",
+                                }
+                              : {
+                                  background: "var(--accent-soft)",
+                                  borderColor:
+                                    "color-mix(in srgb, var(--accent) 32%, transparent)",
+                                  color: "var(--accent)",
+                                }
+                          }
+                        >
+                          {accessibilityGranted ? "Erteilt" : "Fehlt"}
+                        </span>
+                        {!accessibilityGranted && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              ondaApi
+                                .requestAccessibilityPermission(true)
+                                .then((ok) => setAccessibilityGranted(ok))
+                                .catch(() => {});
+                            }}
+                            className="onda-btn-primary h-8 px-3 rounded-[6px] text-[12px]"
+                          >
+                            Bedienhilfen öffnen
+                          </button>
+                        )}
+                      </div>
+                    </SettingRow>
+                  )}
                 </div>
               </section>
 
