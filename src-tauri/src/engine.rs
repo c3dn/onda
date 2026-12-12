@@ -108,19 +108,14 @@ impl EngineManager {
         }
 
         // 2. Bundled inside installer resources (e.g. macOS Apple Silicon Metal)
+        // Note: Tauri v2 `"resources": ["resources/**/*"]` places files under `res_dir/resources/...`
         if let Ok(res_dir) = app.path().resource_dir() {
-            for candidate in [
-                res_dir.join("binaries").join("whisper").join(exe_name),
-                res_dir.join("binaries").join(exe_name),
-                res_dir.join(exe_name),
-            ] {
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+            if let Some(found) = find_in_resource_dir(&res_dir, "whisper", exe_name) {
+                return Some(found);
             }
         }
 
-        // 3. System PATH (e.g. Homebrew whisper-cpp on macOS)
+        // 3. System PATH + macOS Homebrew / standard install directories
         find_in_path(exe_name)
     }
 
@@ -138,18 +133,12 @@ impl EngineManager {
 
         // 2. Bundled inside installer resources (e.g. macOS Apple Silicon Metal)
         if let Ok(res_dir) = app.path().resource_dir() {
-            for candidate in [
-                res_dir.join("binaries").join("llama").join(exe_name),
-                res_dir.join("binaries").join(exe_name),
-                res_dir.join(exe_name),
-            ] {
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+            if let Some(found) = find_in_resource_dir(&res_dir, "llama", exe_name) {
+                return Some(found);
             }
         }
 
-        // 3. System PATH
+        // 3. System PATH + macOS Homebrew / standard install directories
         find_in_path(exe_name)
     }
 
@@ -301,7 +290,10 @@ impl EngineManager {
 
         if let Some(parent) = bin.parent() {
             cmd.current_dir(parent);
+            configure_macos_dyld_env(&mut cmd, parent);
         }
+
+        ensure_unix_executable(bin);
 
         if config.gpu_backend == GpuBackend::Cpu {
             cmd.arg("--no-gpu");
@@ -344,7 +336,10 @@ impl EngineManager {
 
         if let Some(parent) = bin.parent() {
             cmd.current_dir(parent);
+            configure_macos_dyld_env(&mut cmd, parent);
         }
+
+        ensure_unix_executable(bin);
 
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -527,15 +522,48 @@ async fn install_whisper_engine(
     #[cfg(target_os = "macos")]
     {
         // On macOS, our release DMG bundles whisper-server with Metal natively.
-        // In dev/source mode, guide the user or check brew whisper-cpp.
-        let _ = (app, llama_dir, backend);
+        // If missing (e.g. dev mode or stripped build), check standard Homebrew/system paths
+        // and automatically run `brew install whisper-cpp` when Homebrew is available.
+        let _ = (llama_dir, backend);
         if find_in_path("whisper-server").is_some() {
+            emit_done(app, "engine-whisper", "Whisper Engine bereit");
             return Ok(());
         }
-        return Err(
-            "macOS Dev-Modus: Bitte installiere die Onda .dmg (inkl. Metal-Engine) oder führe `brew install whisper-cpp` aus."
+
+        if let Some(brew_bin) = find_in_path("brew") {
+            emit_extracting(app, "engine-whisper", "Installiere whisper-cpp via Homebrew…");
+            let status = tokio::task::spawn_blocking(move || {
+                Command::new(brew_bin)
+                    .args(["install", "whisper-cpp"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .output()
+            })
+            .await
+            .map_err(|e| format!("Homebrew-Aufruf fehlgeschlagen: {}", e))?
+            .map_err(|e| format!("Homebrew konnte nicht gestartet werden: {}", e))?;
+
+            if status.status.success() && find_in_path("whisper-server").is_some() {
+                emit_done(app, "engine-whisper", "Whisper Engine (Homebrew) bereit");
+                return Ok(());
+            }
+
+            let stderr = String::from_utf8_lossy(&status.stderr);
+            let detail = stderr.lines().last().unwrap_or("").trim();
+            return Err(format!(
+                "Homebrew konnte whisper-cpp nicht installieren{}. Bitte führe im Terminal `brew install whisper-cpp` aus oder lade die neueste Onda .dmg.",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", detail)
+                }
+            ));
+        }
+
+        Err(
+            "Whisper Engine nicht gefunden. Bitte lade die neueste Onda .dmg (inkl. Metal-Engine) oder installiere Homebrew + `brew install whisper-cpp`."
                 .to_string(),
-        );
+        )
     }
 
     #[cfg(target_os = "windows")]
@@ -618,8 +646,11 @@ async fn install_llama_engine(
         emit_extracting(app, "engine-llama", "Entpacke Cleanup Engine…");
         extract_archive(&archive_path, dest_dir)?;
         let _ = std::fs::remove_file(&archive_path);
+        if let Some(bin) = find_file_recursive(dest_dir, "llama-server") {
+            ensure_unix_executable(&bin);
+        }
         emit_done(app, "engine-llama", "Cleanup Engine bereit");
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -801,9 +832,51 @@ fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
     None
 }
 
+fn find_in_resource_dir(res_dir: &Path, subdir: &str, exe_name: &str) -> Option<PathBuf> {
+    for candidate in [
+        res_dir.join("resources").join("binaries").join(subdir).join(exe_name),
+        res_dir.join("resources").join("binaries").join(exe_name),
+        res_dir.join("binaries").join(subdir).join(exe_name),
+        res_dir.join("binaries").join(exe_name),
+        res_dir.join("resources").join(exe_name),
+        res_dir.join(exe_name),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    find_file_recursive(res_dir, exe_name)
+}
+
 fn find_in_path(exe_name: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(paths) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&paths));
+    }
+
+    // macOS GUI `.app` bundles launched via Finder/Dock inherit a minimal PATH
+    // without Homebrew or user-local directories, so check them explicitly.
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/opt/homebrew/opt/whisper-cpp/bin"));
+        dirs.push(PathBuf::from("/opt/homebrew/opt/llama.cpp/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/local/opt/whisper-cpp/bin"));
+        dirs.push(PathBuf::from("/usr/local/opt/llama.cpp/bin"));
+        dirs.push(PathBuf::from("/opt/local/bin"));
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_path = PathBuf::from(home);
+            dirs.push(home_path.join(".local").join("bin"));
+            dirs.push(home_path.join(".nix-profile").join("bin"));
+        }
+    }
+
+    find_in_dirs(&dirs, exe_name)
+}
+
+fn find_in_dirs(dirs: &[PathBuf], exe_name: &str) -> Option<PathBuf> {
+    for dir in dirs {
         let full = dir.join(exe_name);
         if full.is_file() {
             return Some(full);
@@ -811,6 +884,36 @@ fn find_in_path(exe_name: &str) -> Option<PathBuf> {
     }
     None
 }
+
+#[cfg(target_os = "macos")]
+fn configure_macos_dyld_env(cmd: &mut Command, bin_dir: &Path) {
+    let dir_str = bin_dir.to_string_lossy();
+    for var in ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"] {
+        let combined = match std::env::var(var) {
+            Ok(existing) if !existing.is_empty() => format!("{}:{}", dir_str, existing),
+            _ => dir_str.to_string(),
+        };
+        cmd.env(var, combined);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn configure_macos_dyld_env(_cmd: &mut Command, _bin_dir: &Path) {}
+
+#[cfg(unix)]
+fn ensure_unix_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.mode() & 0o111 == 0 {
+            perms.set_mode(perms.mode() | 0o755);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_unix_executable(_path: &Path) {}
 
 fn emit_extracting(app: &AppHandle, id: &str, label: &str) {
     let _ = app.emit(
@@ -909,5 +1012,55 @@ async fn warmup_llama() {
             .json(&payload)
             .send()
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_bundled_binary_under_tauri_v2_nested_resources_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "onda-engine-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested = base
+            .join("resources")
+            .join("binaries")
+            .join("whisper");
+        std::fs::create_dir_all(&nested).unwrap();
+        let bin = nested.join("whisper-server");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+
+        let found = find_in_resource_dir(&base, "whisper", "whisper-server");
+        assert_eq!(found.as_deref(), Some(bin.as_path()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn finds_binary_in_extra_dirs_when_first_dir_is_empty() {
+        let base = std::env::temp_dir().join(format!(
+            "onda-dirs-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let empty_dir = base.join("usr-bin");
+        let brew_dir = base.join("opt-homebrew-bin");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::create_dir_all(&brew_dir).unwrap();
+        let bin = brew_dir.join("whisper-server");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+
+        let found = find_in_dirs(&[empty_dir, brew_dir], "whisper-server");
+        assert_eq!(found.as_deref(), Some(bin.as_path()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

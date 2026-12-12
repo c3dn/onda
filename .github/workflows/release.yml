@@ -52,11 +52,13 @@ jobs:
           set -euo pipefail
           mkdir -p src-tauri/resources/binaries/whisper src-tauri/resources/binaries/llama
 
-          # Build whisper-server natively with Apple Metal
+          # Build whisper-server statically with embedded Apple Metal shaders (zero dylib rpath issues)
           git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /tmp/whisper.cpp
           cmake -S /tmp/whisper.cpp -B /tmp/whisper.cpp/build \
             -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
             -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
             -DWHISPER_BUILD_EXAMPLES=ON \
             -DWHISPER_BUILD_TESTS=OFF
           cmake --build /tmp/whisper.cpp/build --target whisper-server -j
@@ -64,14 +66,29 @@ jobs:
           find /tmp/whisper.cpp/build -name "*.dylib" -exec cp {} src-tauri/resources/binaries/whisper/ \;
           chmod +x src-tauri/resources/binaries/whisper/whisper-server
 
+          # Smoke-test bundled whisper-server right here in CI
+          ./src-tauri/resources/binaries/whisper/whisper-server --help >/dev/null
+          otool -L src-tauri/resources/binaries/whisper/whisper-server
+
           # Fetch prebuilt llama-server for macOS arm64 (Metal) using GITHUB_TOKEN to avoid rate limits
           LLAMA_URL=$(curl -fsSL \
             -H "Authorization: Bearer ${GITHUB_TOKEN}" \
             -H "User-Agent: onda-release-ci" \
             "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10" | \
             python3 -c "import sys,json; rels=json.load(sys.stdin); print(next(a['browser_download_url'] for r in rels for a in r.get('assets',[]) if 'bin-macos-arm64.tar.gz' in a['name']))")
+          mkdir -p /tmp/llama-extract
           curl -fsSL -o /tmp/llama-macos.tar.gz "$LLAMA_URL"
-          tar -xzf /tmp/llama-macos.tar.gz -C src-tauri/resources/binaries/llama --strip-components=1 || tar -xzf /tmp/llama-macos.tar.gz -C src-tauri/resources/binaries/llama
+          tar -xzf /tmp/llama-macos.tar.gz -C /tmp/llama-extract
+          LLAMA_BIN=$(find /tmp/llama-extract -type f -name "llama-server" | head -n 1)
+          test -n "$LLAMA_BIN"
+          LLAMA_DIR=$(dirname "$LLAMA_BIN")
+          cp "$LLAMA_BIN" src-tauri/resources/binaries/llama/llama-server
+          find "$LLAMA_DIR" -maxdepth 2 \( -name "*.dylib" -o -name "*.metal" -o -name "*.metallib" \) -exec cp {} src-tauri/resources/binaries/llama/ \;
+          chmod +x src-tauri/resources/binaries/llama/llama-server
+
+          # Smoke-test bundled llama-server with co-located dylibs
+          DYLD_LIBRARY_PATH="$(pwd)/src-tauri/resources/binaries/llama" ./src-tauri/resources/binaries/llama/llama-server --help >/dev/null
+          ls -lh src-tauri/resources/binaries/whisper src-tauri/resources/binaries/llama
 
       - name: Note Windows dynamic GPU engine provisioning
         if: matrix.platform == 'windows-latest'
