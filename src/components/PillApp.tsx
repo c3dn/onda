@@ -34,6 +34,7 @@ export function PillApp() {
     elapsedMs: 0,
     cleanupLevel: "light",
     hotkey: "Alt+Space",
+    mode: "dictation",
   });
   const [audio, setAudio] = useState<AudioLevelPayload>({
     rms: 0,
@@ -47,7 +48,10 @@ export function PillApp() {
 
     ondaApi
       .onPillState((payload) => {
-        setPill(payload);
+        setPill({
+          ...payload,
+          mode: payload.mode ?? "dictation",
+        });
         if (payload.status !== "listening") {
           setAudio((prev) => ({ ...prev, bars: INITIAL_BARS }));
         }
@@ -74,51 +78,88 @@ export function PillApp() {
     return null;
   }
 
+  const isCommand = pill.mode === "command";
   const isListening = pill.status === "listening";
   const isHandsFree = isListening && pill.message.toLowerCase().includes("hands-free");
   const isProcessing = pill.status === "transcribing" || pill.status === "cleaning";
   const isDone = pill.status === "done";
   const isError = pill.status === "error";
+  const isCommandActive = isCommand && (isListening || isProcessing);
 
   const formattedError = isError ? formatPillError(pill.message) : "";
   const doneTelemetry = isDone ? pill.message.trim() : "";
   const showRightZone = isListening || (isDone && doneTelemetry.length > 0);
 
-  const borderColor = isHandsFree
-    ? "color-mix(in srgb, var(--accent) 34%, transparent)"
-    : isListening
-      ? "color-mix(in srgb, var(--signal-live) 34%, transparent)"
-      : isProcessing
+  const borderColor = isError
+    ? "color-mix(in srgb, var(--signal-live) 34%, transparent)"
+    : isCommandActive
+      ? "color-mix(in srgb, var(--accent) 44%, transparent)"
+      : isHandsFree
         ? "color-mix(in srgb, var(--accent) 34%, transparent)"
-        : isDone
-          ? "color-mix(in srgb, var(--signal-ok) 30%, transparent)"
-          : isError
-            ? "color-mix(in srgb, var(--signal-live) 34%, transparent)"
-            : "var(--border-subtle)";
+        : isListening
+          ? "color-mix(in srgb, var(--signal-live) 34%, transparent)"
+          : isProcessing
+            ? "color-mix(in srgb, var(--accent) 34%, transparent)"
+            : isDone
+              ? "color-mix(in srgb, var(--signal-ok) 30%, transparent)"
+              : isCommand
+                ? "color-mix(in srgb, var(--accent) 26%, transparent)"
+                : "var(--border-subtle)";
+
+  const shellBackground = isCommandActive
+    ? "color-mix(in srgb, var(--accent) 6%, var(--bg-surface))"
+    : "var(--bg-surface)";
+
+  const doneLabel = isCommand ? "Angewendet" : "Eingefügt";
 
   const liveAnnouncement = isHandsFree
-    ? "Hands-Free Aufnahme aktiv"
+    ? isCommand
+      ? "Befehlsmodus Hands-Free aktiv"
+      : "Hands-Free Aufnahme aktiv"
     : isListening
-      ? "Aufnahme aktiv"
+      ? isCommand
+        ? "Befehlsmodus Aufnahme aktiv"
+        : "Aufnahme aktiv"
       : isProcessing
-        ? pill.message
+        ? isCommand
+          ? `Befehlsmodus: ${pill.message}`
+          : pill.message
         : isDone
           ? doneTelemetry
-            ? `Eingefügt (${doneTelemetry})`
-            : "Eingefügt"
+            ? `${isCommand ? "Befehl angewendet" : "Eingefügt"} (${doneTelemetry})`
+            : isCommand
+              ? "Befehl angewendet"
+              : "Eingefügt"
           : isError
             ? formattedError
             : pill.message;
+
+  const commandBadge = (
+    <span
+      className="onda-tag-accent uppercase shrink-0"
+      style={{
+        fontFamily: "var(--font-sans)",
+        height: "18px",
+        padding: "0 6px",
+        lineHeight: 1,
+        letterSpacing: "0.04em",
+      }}
+      title="Befehlsmodus – bearbeitet markierten Text"
+    >
+      Befehl
+    </span>
+  );
 
   return (
     <div className="w-screen h-screen flex items-center justify-center bg-transparent">
       <div
         className="w-[268px] h-[38px] flex items-center gap-2 px-2.5 rounded-[10px]"
         style={{
-          background: "var(--bg-surface)",
+          background: shellBackground,
           border: `1px solid ${borderColor}`,
           boxShadow: "var(--shadow-pill)",
-          transition: "border-color 180ms cubic-bezier(0.22, 1, 0.36, 1)",
+          transition:
+            "border-color 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms cubic-bezier(0.22, 1, 0.36, 1)",
         }}
       >
         {/* Status-only A11y live region (excludes per-second timer ticks) */}
@@ -137,8 +178,10 @@ export function PillApp() {
             <span
               className="w-1.5 h-1.5 rounded-[2px] shrink-0 live-dot-pulse"
               style={{
-                background: "var(--signal-live)",
-                boxShadow: "0 0 0 2px var(--signal-live-soft)",
+                background: isCommand ? "var(--accent)" : "var(--signal-live)",
+                boxShadow: isCommand
+                  ? "0 0 0 2px var(--accent-soft)"
+                  : "0 0 0 2px var(--signal-live-soft)",
               }}
             />
           )}
@@ -170,12 +213,15 @@ export function PillApp() {
           className={`flex-1 flex items-center min-w-0 ${isListening ? "justify-center" : "justify-start"}`}
         >
           {isListening ? (
-            <div className="flex items-center gap-2 min-w-0">
+            <div
+              className={`flex items-center min-w-0 ${isCommand && isHandsFree ? "gap-1.5" : "gap-2"}`}
+            >
+              {isCommand && commandBadge}
               <LiveWaveform
                 bars={audio.bars}
                 mode="listening"
                 variant="hud"
-                barCount={isHandsFree ? 12 : 16}
+                barCount={isCommand && isHandsFree ? 8 : isCommand || isHandsFree ? 12 : 16}
               />
               {isHandsFree && (
                 <span
@@ -187,18 +233,19 @@ export function PillApp() {
                   }}
                   title={`Hands-Free aktiv · 1× ${pill.hotkey} stoppt`}
                 >
-                  Hands-Free
+                  {isCommand ? "HF" : "Hands-Free"}
                 </span>
               )}
             </div>
           ) : isProcessing ? (
-            <div className="flex items-center gap-2 min-w-0">
+            <div className={`flex items-center min-w-0 ${isCommand ? "gap-1.5" : "gap-2"}`}>
+              {isCommand && commandBadge}
               <LiveWaveform
                 bars={INITIAL_BARS}
                 mode="processing"
                 variant="hud"
                 height={14}
-                barCount={10}
+                barCount={isCommand ? 7 : 10}
               />
               <span
                 className="text-[12px] font-medium truncate"
@@ -212,7 +259,7 @@ export function PillApp() {
               className="text-[12px] font-medium truncate"
               style={{ color: "var(--ink-primary)" }}
             >
-              Eingefügt
+              {doneLabel}
             </span>
           ) : isError ? (
             <span
@@ -251,8 +298,8 @@ export function PillApp() {
                 <button
                   type="button"
                   onClick={() => ondaApi.cancelDictation()}
-                  aria-label="Diktat verwerfen"
-                  title="Aufnahme verwerfen"
+                  aria-label={isCommand ? "Befehl verwerfen" : "Diktat verwerfen"}
+                  title={isCommand ? "Befehl verwerfen" : "Aufnahme verwerfen"}
                   className="w-5 h-5 rounded-[6px] flex items-center justify-center text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-raised)] active:scale-[0.98] transition-[background-color,color,transform] duration-150 cursor-pointer border-0 bg-transparent shrink-0"
                 >
                   <X size={12} strokeWidth={1.75} />

@@ -1,17 +1,20 @@
 use crate::audio::AudioManager;
+use crate::context::{detect_active_app, resolve_app_tone};
 use crate::engine::EngineManager;
 use crate::hardware::detect_hardware;
+use crate::hotkey::HotkeyManager;
 use crate::models::{delete_model, download_model, list_models};
-use crate::paste::{copy_text_to_clipboard, paste_into_active_app};
+use crate::paste::{capture_selected_text, copy_text_to_clipboard, paste_into_active_app};
 use crate::pipeline::{
-    apply_snippets, build_entry, cleanup_transcript, join_streaming_segments, shared_http_client,
-    transcribe_wav, transcribe_wav_with_context,
+    apply_snippets, build_entry, cleanup_transcript, join_streaming_segments,
+    run_command_transform, shared_http_client, transcribe_wav, transcribe_wav_with_context,
 };
 use crate::sound::{play_cue, SoundCue};
 use crate::store::AppStore;
 use crate::types::{
-    CleanupLevel, CleanupProvider, DictationEntry, DictionaryTerm, EngineStatus, HardwareInfo,
-    ModelSpec, OndaConfig, PillPayload, PillStatus, SnippetItem, SttProvider,
+    AppTone, CleanupLevel, CleanupProvider, DictationEntry, DictionaryTerm, EngineStatus,
+    HardwareInfo, ModelSpec, OndaConfig, PillMode, PillPayload, PillStatus, SnippetItem,
+    SttProvider,
 };
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +22,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
 use tauri_plugin_autostart::ManagerExt;
-use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 pub struct StreamingResult {
     pub committed_offset: usize,
@@ -35,10 +37,14 @@ pub struct AppState {
     pub store: Arc<AppStore>,
     pub audio: Arc<AudioManager>,
     pub engine: Arc<EngineManager>,
+    pub hotkey_manager: Arc<HotkeyManager>,
+    pub hotkeys_paused: Arc<AtomicBool>,
     pub is_recording: Arc<AtomicBool>,
     pub is_processing: Arc<AtomicBool>,
     pub sandbox_mode: Arc<AtomicBool>,
     pub hands_free_locked: Arc<AtomicBool>,
+    pub active_command_mode: Arc<AtomicBool>,
+    pub active_app_at_start: Mutex<Option<String>>,
     pub press_started_at: Mutex<Option<Instant>>,
     pub last_tap_released_at: Mutex<Option<Instant>>,
     pub streaming: Mutex<Option<StreamingSession>>,
@@ -71,12 +77,22 @@ pub fn position_and_show_pill(app: &AppHandle, show: bool) {
 
 pub fn emit_pill(app: &AppHandle, state: &AppState, status: PillStatus, message: impl Into<String>) {
     let cfg = state.store.get_config();
+    let is_cmd = state.active_command_mode.load(Ordering::SeqCst);
     let payload = PillPayload {
         status,
         message: message.into(),
         elapsed_ms: 0,
         cleanup_level: cfg.cleanup_level,
-        hotkey: cfg.hotkey.clone(),
+        hotkey: if is_cmd {
+            cfg.command_hotkey.clone()
+        } else {
+            cfg.hotkey.clone()
+        },
+        mode: if is_cmd {
+            PillMode::Command
+        } else {
+            PillMode::Dictation
+        },
     };
     let _ = app.emit("onda://pill-state", payload);
     if cfg.show_pill {
@@ -88,14 +104,15 @@ pub fn emit_pill(app: &AppHandle, state: &AppState, status: PillStatus, message:
 }
 
 pub async fn begin_dictation_flow(app: AppHandle, state: Arc<AppState>) -> Result<(), String> {
-    begin_dictation_flow_with_cue(app, state, "Hört zu…", Some(SoundCue::Start)).await
+    begin_session_flow_with_cue(app, state, "Hört zu…", Some(SoundCue::Start), false).await
 }
 
-pub async fn begin_dictation_flow_with_cue(
+pub async fn begin_session_flow_with_cue(
     app: AppHandle,
     state: Arc<AppState>,
     pill_label: &str,
     cue: Option<SoundCue>,
+    is_command: bool,
 ) -> Result<(), String> {
     if state.is_processing.load(Ordering::SeqCst) {
         return Ok(());
@@ -103,6 +120,9 @@ pub async fn begin_dictation_flow_with_cue(
     if state.is_recording.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
+
+    state.active_command_mode.store(is_command, Ordering::SeqCst);
+    *state.active_app_at_start.lock().unwrap() = detect_active_app();
 
     // Abort any stale streaming worker if one lingered
     if let Some(stale) = state.streaming.lock().unwrap().take() {
@@ -121,13 +141,16 @@ pub async fn begin_dictation_flow_with_cue(
         .await
     {
         state.is_recording.store(false, Ordering::SeqCst);
+        state.active_command_mode.store(false, Ordering::SeqCst);
+        *state.active_app_at_start.lock().unwrap() = None;
         emit_pill(&app, &state, PillStatus::Error, e.clone());
         schedule_pill_hide(app.clone(), state.clone(), 2200);
         return Err(e);
     }
 
-    // Spawn background chunked streaming transcription when enabled and STT backend is warm/ready
-    if cfg.streaming_enabled {
+    // Spawn background chunked streaming transcription when enabled, not in Command Mode,
+    // and STT backend is warm/ready.
+    if cfg.streaming_enabled && !is_command {
         let stt_ready = match cfg.stt_provider {
             SttProvider::Local => state.engine.is_whisper_running(),
             SttProvider::Groq => !cfg.groq_api_key.trim().is_empty(),
@@ -153,7 +176,7 @@ pub async fn begin_dictation_flow_with_cue(
                     }
 
                     if let Some((wav_bytes, next_offset)) =
-                        audio.snapshot_wav_since(committed_offset)
+                        audio.snapshot_wav_since(committed_offset, cfg_clone.whisper_mode)
                     {
                         if wav_bytes.is_empty() {
                             // Pure silence chunk — advance cursor without calling STT
@@ -207,6 +230,8 @@ pub async fn begin_dictation_flow_with_cue(
 pub fn cancel_dictation_silent(app: &AppHandle, state: &AppState) {
     state.is_recording.store(false, Ordering::SeqCst);
     state.hands_free_locked.store(false, Ordering::SeqCst);
+    state.active_command_mode.store(false, Ordering::SeqCst);
+    *state.active_app_at_start.lock().unwrap() = None;
     if let Some(session) = state.streaming.lock().unwrap().take() {
         session.stop_flag.store(true, Ordering::SeqCst);
         session.handle.abort();
@@ -226,7 +251,10 @@ pub async fn finish_dictation_flow(
     state.hands_free_locked.store(false, Ordering::SeqCst);
     state.is_processing.store(true, Ordering::SeqCst);
     state.engine.touch_activity();
-    play_cue(SoundCue::Stop, state.store.get_config().sound_feedback);
+
+    let cfg = state.store.get_config();
+    let is_command = state.active_command_mode.load(Ordering::SeqCst);
+    play_cue(SoundCue::Stop, cfg.sound_feedback);
 
     // Signal streaming worker not to launch new chunks (any in-flight chunk finishes cleanly)
     let streaming_session = state.streaming.lock().unwrap().take();
@@ -234,12 +262,14 @@ pub async fn finish_dictation_flow(
         session.stop_flag.store(true, Ordering::SeqCst);
     }
 
-    let recorded = match state.audio.stop_recording().await {
+    let recorded = match state.audio.stop_recording(cfg.whisper_mode).await {
         Ok(audio) => audio,
         Err(e) => {
             if let Some(session) = streaming_session {
                 session.handle.abort();
             }
+            state.active_command_mode.store(false, Ordering::SeqCst);
+            *state.active_app_at_start.lock().unwrap() = None;
             state.is_processing.store(false, Ordering::SeqCst);
             emit_pill(&app, &state, PillStatus::Hidden, "");
             return Err(e);
@@ -251,15 +281,23 @@ pub async fn finish_dictation_flow(
         if let Some(session) = streaming_session {
             session.handle.abort();
         }
+        state.active_command_mode.store(false, Ordering::SeqCst);
+        *state.active_app_at_start.lock().unwrap() = None;
         state.is_processing.store(false, Ordering::SeqCst);
         emit_pill(&app, &state, PillStatus::Hidden, "");
         return Ok(None);
     }
 
-    let cfg = state.store.get_config();
     let dictionary = state.store.get_dictionary();
     let snippets = state.store.get_snippets();
     let is_sandbox = state.sandbox_mode.load(Ordering::SeqCst);
+    let active_app = state
+        .active_app_at_start
+        .lock()
+        .unwrap()
+        .take()
+        .or_else(detect_active_app);
+    let (applied_tone, custom_instruction) = resolve_app_tone(active_app.as_deref(), &cfg);
 
     emit_pill(&app, &state, PillStatus::Transcribing, "Transkribiert…");
 
@@ -268,6 +306,7 @@ pub async fn finish_dictation_flow(
         if let Some(session) = streaming_session {
             session.handle.abort();
         }
+        state.active_command_mode.store(false, Ordering::SeqCst);
         state.is_processing.store(false, Ordering::SeqCst);
         emit_pill(&app, &state, PillStatus::Error, e.clone());
         schedule_pill_hide(app.clone(), state.clone(), 2800);
@@ -292,7 +331,7 @@ pub async fn finish_dictation_flow(
 
     let (raw_text, stt_ms) = if stream_res.committed_offset > 0 {
         let mut segments = stream_res.segments;
-        match recorded.wav_since(stream_res.committed_offset, 150) {
+        match recorded.wav_since(stream_res.committed_offset, 150, cfg.whisper_mode) {
             Ok(Some((tail_wav, _tail_ms))) => {
                 let prior = join_streaming_segments(&segments);
                 let ctx_opt = if prior.is_empty() {
@@ -308,6 +347,7 @@ pub async fn finish_dictation_flow(
                         (join_streaming_segments(&segments), ms)
                     }
                     Err(e) => {
+                        state.active_command_mode.store(false, Ordering::SeqCst);
                         state.is_processing.store(false, Ordering::SeqCst);
                         emit_pill(&app, &state, PillStatus::Error, e.clone());
                         schedule_pill_hide(app.clone(), state.clone(), 2800);
@@ -324,6 +364,7 @@ pub async fn finish_dictation_flow(
                 match transcribe_wav(recorded.wav_bytes.clone(), &cfg, &dictionary).await {
                     Ok(res) => res,
                     Err(e) => {
+                        state.active_command_mode.store(false, Ordering::SeqCst);
                         state.is_processing.store(false, Ordering::SeqCst);
                         emit_pill(&app, &state, PillStatus::Error, e.clone());
                         schedule_pill_hide(app.clone(), state.clone(), 2800);
@@ -336,6 +377,7 @@ pub async fn finish_dictation_flow(
         match transcribe_wav(recorded.wav_bytes.clone(), &cfg, &dictionary).await {
             Ok(res) => res,
             Err(e) => {
+                state.active_command_mode.store(false, Ordering::SeqCst);
                 state.is_processing.store(false, Ordering::SeqCst);
                 emit_pill(&app, &state, PillStatus::Error, e.clone());
                 schedule_pill_hide(app.clone(), state.clone(), 2800);
@@ -345,9 +387,77 @@ pub async fn finish_dictation_flow(
     };
 
     if raw_text.trim().is_empty() {
+        state.active_command_mode.store(false, Ordering::SeqCst);
         state.is_processing.store(false, Ordering::SeqCst);
         emit_pill(&app, &state, PillStatus::Hidden, "");
         return Ok(None);
+    }
+
+    // Command Mode branch: capture selected text and transform it via LLM
+    if is_command && !is_sandbox {
+        let (selected_opt, _prev_clipboard) = tokio::task::spawn_blocking(capture_selected_text)
+            .await
+            .unwrap_or((None, None));
+
+        if let Some(selected_text) = selected_opt {
+            emit_pill(&app, &state, PillStatus::Cleaning, "Bearbeitet…");
+            let cleanup =
+                run_command_transform(&selected_text, &raw_text, &cfg, &dictionary).await;
+
+            if !cleanup.used_ai_cleanup {
+                state.active_command_mode.store(false, Ordering::SeqCst);
+                state.is_processing.store(false, Ordering::SeqCst);
+                emit_pill(
+                    &app,
+                    &state,
+                    PillStatus::Error,
+                    "Kein KI-Modell für Command Mode",
+                );
+                schedule_pill_hide(app.clone(), state.clone(), 2600);
+                return Ok(None);
+            }
+
+            let final_text = cleanup.text.clone();
+            let entry = build_entry(
+                &recorded,
+                raw_text,
+                cleanup,
+                stt_ms,
+                &cfg,
+                false,
+                active_app,
+                AppTone::Default,
+                true,
+            );
+
+            let _ = state.store.push_history(entry.clone());
+            let _ = app.emit("onda://dictation-complete", entry.clone());
+
+            if cfg.auto_paste {
+                let text_to_paste = final_text;
+                let restore = cfg.restore_clipboard;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = paste_into_active_app(&text_to_paste, restore);
+                })
+                .await;
+            }
+
+            state.engine.touch_activity();
+            state.is_processing.store(false, Ordering::SeqCst);
+            play_cue(SoundCue::Done, cfg.sound_feedback);
+            emit_pill(
+                &app,
+                &state,
+                PillStatus::Done,
+                format!("{} ms", entry.total_ms),
+            );
+            state.active_command_mode.store(false, Ordering::SeqCst);
+            schedule_pill_hide(app.clone(), state.clone(), 1200);
+            return Ok(Some(entry));
+        }
+
+        // Graceful fallback when no text was selected: treat as normal dictation
+        state.active_command_mode.store(false, Ordering::SeqCst);
     }
 
     let with_snippets = apply_snippets(&raw_text, &snippets);
@@ -365,10 +475,28 @@ pub async fn finish_dictation_flow(
         emit_pill(&app, &state, PillStatus::Cleaning, "Bereinigt…");
     }
 
-    let cleanup = cleanup_transcript(&with_snippets, &cfg, &dictionary, llama_running).await;
+    let cleanup = cleanup_transcript(
+        &with_snippets,
+        &cfg,
+        &dictionary,
+        llama_running,
+        applied_tone,
+        custom_instruction.as_deref(),
+    )
+    .await;
     let final_text = cleanup.text.clone();
 
-    let entry = build_entry(&recorded, raw_text, cleanup, stt_ms, &cfg, is_sandbox);
+    let entry = build_entry(
+        &recorded,
+        raw_text,
+        cleanup,
+        stt_ms,
+        &cfg,
+        is_sandbox,
+        active_app,
+        applied_tone,
+        false,
+    );
 
     let _ = state.store.push_history(entry.clone());
     let _ = app.emit("onda://dictation-complete", entry.clone());
@@ -383,6 +511,7 @@ pub async fn finish_dictation_flow(
     }
 
     state.engine.touch_activity();
+    state.active_command_mode.store(false, Ordering::SeqCst);
     state.is_processing.store(false, Ordering::SeqCst);
     play_cue(SoundCue::Done, cfg.sound_feedback);
     emit_pill(
@@ -403,16 +532,6 @@ fn schedule_pill_hide(app: AppHandle, state: Arc<AppState>, delay_ms: u64) {
             emit_pill(&app, &state, PillStatus::Hidden, "");
         }
     });
-}
-
-pub fn register_active_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
-    let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-    if hotkey.trim().is_empty() {
-        return Ok(());
-    }
-    gs.register(hotkey)
-        .map_err(|e| format!("Hotkey '{}' konnte nicht registriert werden: {}", hotkey, e))
 }
 
 // ============================================================
@@ -438,8 +557,11 @@ pub async fn update_config(
     let prev = state.store.get_config();
     state.store.save_config(config.clone())?;
 
-    if prev.hotkey != config.hotkey {
-        register_active_hotkey(&app, &config.hotkey)?;
+    if prev.hotkey != config.hotkey
+        || prev.command_hotkey != config.command_hotkey
+        || prev.command_mode_enabled != config.command_mode_enabled
+    {
+        state.hotkey_manager.update_bindings(&app, &config)?;
     }
 
     if prev.launch_at_login != config.launch_at_login {
@@ -706,6 +828,11 @@ pub fn cancel_dictation(app: AppHandle, state: State<'_, Arc<AppState>>) {
 #[tauri::command]
 pub fn set_sandbox_mode(state: State<'_, Arc<AppState>>, active: bool) {
     state.sandbox_mode.store(active, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn pause_hotkeys(state: State<'_, Arc<AppState>>, paused: bool) {
+    state.hotkeys_paused.store(paused, Ordering::SeqCst);
 }
 
 #[tauri::command]

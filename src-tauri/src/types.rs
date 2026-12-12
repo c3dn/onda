@@ -67,6 +67,58 @@ pub enum CleanupProvider {
     Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AppTone {
+    #[default]
+    Default,
+    Casual,
+    Professional,
+    Technical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStyleRule {
+    pub id: String,
+    pub app_pattern: String,
+    pub label: String,
+    pub tone: AppTone,
+    #[serde(default)]
+    pub custom_instruction: String,
+}
+
+pub fn default_app_style_rules() -> Vec<AppStyleRule> {
+    vec![
+        AppStyleRule {
+            id: "rule-code".to_string(),
+            app_pattern: "code,cursor,antigravity,windowsterminal,wt,iterm2,warp,idea,zed"
+                .to_string(),
+            label: "Code & Terminal".to_string(),
+            tone: AppTone::Technical,
+            custom_instruction: String::new(),
+        },
+        AppStyleRule {
+            id: "rule-chat".to_string(),
+            app_pattern: "slack,discord,whatsapp,telegram,teams,messages".to_string(),
+            label: "Chat & Messaging".to_string(),
+            tone: AppTone::Casual,
+            custom_instruction: String::new(),
+        },
+        AppStyleRule {
+            id: "rule-email".to_string(),
+            app_pattern: "outlook,mail,thunderbird,superhuman,notion,word".to_string(),
+            label: "E-Mail & Dokumente".to_string(),
+            tone: AppTone::Professional,
+            custom_instruction: String::new(),
+        },
+    ]
+}
+
+fn default_command_hotkey() -> String {
+    "Control+Shift+Space".to_string()
+}
+
 fn default_openrouter_model() -> String {
     "google/gemini-2.5-flash-lite".to_string()
 }
@@ -113,6 +165,16 @@ pub struct OndaConfig {
     pub streaming_enabled: bool,
     #[serde(default = "default_true")]
     pub sound_feedback: bool,
+    #[serde(default = "default_command_hotkey")]
+    pub command_hotkey: String,
+    #[serde(default = "default_true")]
+    pub command_mode_enabled: bool,
+    #[serde(default)]
+    pub whisper_mode: bool,
+    #[serde(default = "default_true")]
+    pub app_aware_styles: bool,
+    #[serde(default = "default_app_style_rules")]
+    pub app_style_rules: Vec<AppStyleRule>,
 }
 
 impl Default for OndaConfig {
@@ -149,6 +211,11 @@ impl Default for OndaConfig {
             idle_unload_minutes: default_idle_unload_minutes(),
             streaming_enabled: true,
             sound_feedback: true,
+            command_hotkey: default_command_hotkey(),
+            command_mode_enabled: true,
+            whisper_mode: false,
+            app_aware_styles: true,
+            app_style_rules: default_app_style_rules(),
         }
     }
 }
@@ -228,6 +295,14 @@ pub struct DictationEntry {
     pub stt_provider_label: String,
     #[serde(default)]
     pub cleanup_provider_label: String,
+    #[serde(default)]
+    pub active_app: Option<String>,
+    #[serde(default)]
+    pub applied_tone: AppTone,
+    #[serde(default)]
+    pub is_command_mode: bool,
+    #[serde(default)]
+    pub wpm: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,6 +335,14 @@ pub enum PillStatus {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PillMode {
+    #[default]
+    Dictation,
+    Command,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PillPayload {
@@ -268,6 +351,8 @@ pub struct PillPayload {
     pub elapsed_ms: u64,
     pub cleanup_level: CleanupLevel,
     pub hotkey: String,
+    #[serde(default)]
+    pub mode: PillMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

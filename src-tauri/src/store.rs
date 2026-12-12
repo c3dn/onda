@@ -196,3 +196,75 @@ fn write_json<T: serde::Serialize>(path: &Path, val: &T) -> Result<(), String> {
     let serialized = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
     std::fs::write(path, serialized).map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::AppTone;
+
+    #[test]
+    fn app_store_loads_legacy_config_and_history_with_v020_defaults() {
+        let dir = std::env::temp_dir().join(format!("onda-store-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let legacy_config = r#"{
+            "onboardingCompleted": true,
+            "hotkey": "Alt+Space",
+            "hotkeyMode": "smart",
+            "language": "auto",
+            "cleanupLevel": "light",
+            "selectedSttModel": "whisper-large-v3-turbo-q5_0",
+            "selectedLlmModel": "qwen3-4b-q4_k_m",
+            "enableAiCleanup": true,
+            "gpuBackend": "vulkan",
+            "microphoneName": null,
+            "autoPaste": true,
+            "restoreClipboard": true,
+            "showPill": true,
+            "launchAtLogin": false,
+            "theme": "dark"
+        }"#;
+        std::fs::write(dir.join("config.json"), legacy_config).unwrap();
+
+        let legacy_history = r#"[{
+            "id": "entry-1",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "rawText": "test",
+            "cleanedText": "Test.",
+            "appliedText": "Test.",
+            "cleanupLevel": "light",
+            "language": "de",
+            "durationMs": 1500,
+            "sttMs": 120,
+            "llmMs": 0,
+            "totalMs": 120,
+            "sttModel": "whisper-large-v3-turbo-q5_0",
+            "llmModel": null,
+            "usedAiCleanup": false,
+            "revertedToRaw": false,
+            "isSandbox": false
+        }]"#;
+        std::fs::write(dir.join("history.json"), legacy_history).unwrap();
+
+        let store = AppStore::load(dir.clone());
+        let cfg = store.get_config();
+        assert_eq!(cfg.hotkey, "Alt+Space");
+        assert_eq!(cfg.command_hotkey, "Control+Shift+Space");
+        assert!(cfg.command_mode_enabled);
+        assert!(!cfg.whisper_mode);
+        assert!(cfg.app_aware_styles);
+        assert_eq!(cfg.app_style_rules.len(), 3);
+        assert_eq!(cfg.app_style_rules[0].tone, AppTone::Technical);
+        assert_eq!(cfg.app_style_rules[1].tone, AppTone::Casual);
+        assert_eq!(cfg.app_style_rules[2].tone, AppTone::Professional);
+
+        let hist = store.get_history();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].active_app, None);
+        assert_eq!(hist[0].applied_tone, AppTone::Default);
+        assert!(!hist[0].is_command_mode);
+        assert_eq!(hist[0].wpm, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { HubApp } from "./components/HubApp";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { OndaMark } from "./components/OndaMark";
+import { UpdatePopup } from "./components/UpdatePopup";
 import { ondaApi } from "./lib/tauri";
 import type {
   DictationEntry,
@@ -32,6 +33,8 @@ export function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
+  const lastUpdateCheckRef = useRef<number>(0);
 
   const refreshAll = useCallback(async () => {
     const [hw, cfg, mod, eng, hist, dict, snip, mics] = await Promise.all([
@@ -60,11 +63,26 @@ export function App() {
       .catch(console.error)
       .finally(() => setLoading(false));
 
-    // Silently check for app updates once on startup (ignore offline/network errors)
-    ondaApi
-      .checkForUpdates()
-      .then(setUpdateInfo)
-      .catch(() => {});
+    // Silent periodic auto-update check (startup + every 30 min + on focus if > 15 min stale)
+    const runSilentUpdateCheck = () => {
+      lastUpdateCheckRef.current = Date.now();
+      ondaApi
+        .checkForUpdates()
+        .then((info) => {
+          setUpdateInfo(info);
+        })
+        .catch(() => {});
+    };
+
+    runSilentUpdateCheck();
+    const updateTimer = window.setInterval(runSilentUpdateCheck, 30 * 60 * 1000);
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastUpdateCheckRef.current > 15 * 60 * 1000) {
+        runSilentUpdateCheck();
+      }
+    };
+    window.addEventListener("focus", onVisibilityOrFocus);
+    document.addEventListener("visibilitychange", onVisibilityOrFocus);
 
     let unDl: (() => void) | undefined;
     let unEng: (() => void) | undefined;
@@ -89,6 +107,9 @@ export function App() {
     });
 
     return () => {
+      window.clearInterval(updateTimer);
+      window.removeEventListener("focus", onVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", onVisibilityOrFocus);
       unDl?.();
       unEng?.();
       unDict?.();
@@ -115,9 +136,13 @@ export function App() {
   const handleCheckForUpdates = useCallback(async () => {
     setCheckingUpdate(true);
     setUpdateError(null);
+    lastUpdateCheckRef.current = Date.now();
     try {
       const info = await ondaApi.checkForUpdates();
       setUpdateInfo(info);
+      if (info.updateAvailable) {
+        setDismissedUpdateVersion(null);
+      }
     } catch (err) {
       setUpdateError(String(err));
     } finally {
@@ -175,26 +200,42 @@ export function App() {
     );
   }
 
+  const showUpdatePopup =
+    Boolean(updateInfo?.updateAvailable) &&
+    dismissedUpdateVersion !== updateInfo?.latestVersion;
+
   return (
-    <HubApp
-      hardware={hardware}
-      config={config}
-      models={models}
-      engineStatus={engineStatus}
-      history={history}
-      dictionary={dictionary}
-      snippets={snippets}
-      downloads={downloads}
-      microphones={microphones}
-      onConfigChange={handleConfigChange}
-      onRefreshAll={refreshAll}
-      onOpenOnboarding={() => setForceOnboarding(true)}
-      updateInfo={updateInfo}
-      checkingUpdate={checkingUpdate}
-      installingUpdate={installingUpdate}
-      updateError={updateError}
-      onCheckForUpdates={handleCheckForUpdates}
-      onInstallUpdate={handleInstallUpdate}
-    />
+    <>
+      <HubApp
+        hardware={hardware}
+        config={config}
+        models={models}
+        engineStatus={engineStatus}
+        history={history}
+        dictionary={dictionary}
+        snippets={snippets}
+        downloads={downloads}
+        microphones={microphones}
+        onConfigChange={handleConfigChange}
+        onRefreshAll={refreshAll}
+        onOpenOnboarding={() => setForceOnboarding(true)}
+        updateInfo={updateInfo}
+        checkingUpdate={checkingUpdate}
+        installingUpdate={installingUpdate}
+        updateError={updateError}
+        onCheckForUpdates={handleCheckForUpdates}
+        onInstallUpdate={handleInstallUpdate}
+      />
+      {showUpdatePopup && updateInfo && (
+        <UpdatePopup
+          updateInfo={updateInfo}
+          installing={installingUpdate}
+          downloadProgress={downloads["app-update"]}
+          error={updateError}
+          onInstall={handleInstallUpdate}
+          onDismiss={() => setDismissedUpdateVersion(updateInfo.latestVersion)}
+        />
+      )}
+    </>
   );
 }

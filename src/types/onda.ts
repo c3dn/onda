@@ -5,6 +5,8 @@ export type DictationLanguage = "auto" | "de" | "en";
 export type ModelKind = "stt" | "llm";
 export type SttProvider = "local" | "groq";
 export type CleanupProvider = "local" | "openrouter" | "instant";
+export type AppTone = "default" | "casual" | "professional" | "technical";
+export type PillMode = "dictation" | "command";
 export type PillStatus =
   | "hidden"
   | "idle"
@@ -27,6 +29,14 @@ export interface HardwareInfo {
   recommendedSttModel: string;
   recommendedLlmModel: string;
   summaryBadge: string;
+}
+
+export interface AppStyleRule {
+  id: string;
+  appPattern: string;
+  label: string;
+  tone: AppTone;
+  customInstruction: string;
 }
 
 export interface OndaConfig {
@@ -53,6 +63,11 @@ export interface OndaConfig {
   idleUnloadMinutes: number;
   streamingEnabled: boolean;
   soundFeedback: boolean;
+  commandHotkey: string;
+  commandModeEnabled: boolean;
+  whisperMode: boolean;
+  appAwareStyles: boolean;
+  appStyleRules: AppStyleRule[];
 }
 
 export interface ModelSpec {
@@ -113,6 +128,10 @@ export interface DictationEntry {
   isSandbox: boolean;
   sttProviderLabel?: string;
   cleanupProviderLabel?: string;
+  activeApp: string | null;
+  appliedTone: AppTone;
+  isCommandMode: boolean;
+  wpm: number;
 }
 
 export interface DictionaryTerm {
@@ -135,6 +154,7 @@ export interface PillPayload {
   elapsedMs: number;
   cleanupLevel: CleanupLevel;
   hotkey: string;
+  mode: PillMode;
 }
 
 export interface AudioLevelPayload {

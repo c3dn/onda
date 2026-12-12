@@ -1,8 +1,8 @@
 use crate::audio::RecordedAudio;
 use crate::engine::{LLAMA_PORT, WHISPER_PORT};
 use crate::types::{
-    CleanupLevel, CleanupProvider, DictationEntry, DictationLanguage, DictionaryTerm, GpuBackend,
-    OndaConfig, SnippetItem, SttProvider,
+    AppTone, CleanupLevel, CleanupProvider, DictationEntry, DictationLanguage, DictionaryTerm,
+    GpuBackend, OndaConfig, SnippetItem, SttProvider,
 };
 use chrono::Utc;
 use reqwest::multipart;
@@ -54,6 +54,8 @@ pub struct CleanupOutcome {
     pub provider_label: String,
     pub model_name: Option<String>,
 }
+
+pub type CleanupResult = CleanupOutcome;
 
 pub fn stt_provider_label(config: &OndaConfig) -> String {
     match config.stt_provider {
@@ -256,6 +258,8 @@ pub async fn cleanup_transcript(
     config: &OndaConfig,
     dictionary: &[DictionaryTerm],
     llama_running: bool,
+    tone: AppTone,
+    custom_instruction: Option<&str>,
 ) -> CleanupOutcome {
     if !config.enable_ai_cleanup
         || config.cleanup_level == CleanupLevel::Raw
@@ -276,7 +280,9 @@ pub async fn cleanup_transcript(
             if config.openrouter_api_key.trim().is_empty() {
                 return run_instant_cleanup(raw_text, dictionary);
             }
-            match cleanup_via_openrouter(raw_text, config, dictionary).await {
+            match cleanup_via_openrouter(raw_text, config, dictionary, tone, custom_instruction)
+                .await
+            {
                 Ok((text, ms, model)) => CleanupOutcome {
                     text,
                     ms,
@@ -291,7 +297,15 @@ pub async fn cleanup_transcript(
             if !llama_running {
                 return run_instant_cleanup(raw_text, dictionary);
             }
-            match cleanup_via_local_llama(raw_text, config.cleanup_level, dictionary).await {
+            match cleanup_via_local_llama(
+                raw_text,
+                config.cleanup_level,
+                dictionary,
+                tone,
+                custom_instruction,
+            )
+            .await
+            {
                 Ok((text, ms)) => CleanupOutcome {
                     text,
                     ms,
@@ -303,6 +317,111 @@ pub async fn cleanup_transcript(
             }
         }
     }
+}
+
+/// Executes Onda Command Mode: transforms `selected_text` strictly according to the spoken
+/// `instruction` using OpenRouter or local `llama-server`.
+pub async fn run_command_transform(
+    selected_text: &str,
+    instruction: &str,
+    config: &OndaConfig,
+    dictionary: &[DictionaryTerm],
+) -> CleanupResult {
+    let system_prompt = build_command_system_prompt(dictionary);
+    let user_prompt = format!(
+        "<selected_text>\n{}\n</selected_text>\n\n<instruction>\n{}\n</instruction>",
+        selected_text,
+        instruction.trim()
+    );
+
+    let has_openrouter = !config.openrouter_api_key.trim().is_empty();
+
+    let try_openrouter_first = match config.cleanup_provider {
+        CleanupProvider::Openrouter => has_openrouter,
+        CleanupProvider::Local => false,
+        CleanupProvider::Instant => has_openrouter,
+    };
+
+    if try_openrouter_first {
+        if let Ok((text, ms, model)) =
+            chat_via_openrouter(&system_prompt, &user_prompt, config, 2048, false).await
+        {
+            return CleanupOutcome {
+                text,
+                ms,
+                used_ai_cleanup: true,
+                provider_label: "OpenRouter".to_string(),
+                model_name: Some(model),
+            };
+        }
+        if let Ok((text, ms)) =
+            chat_via_local_llama(&system_prompt, &user_prompt, 2048, false).await
+        {
+            return CleanupOutcome {
+                text,
+                ms,
+                used_ai_cleanup: true,
+                provider_label: "Qwen3 Lokal".to_string(),
+                model_name: Some(config.selected_llm_model.clone()),
+            };
+        }
+    } else {
+        if let Ok((text, ms)) =
+            chat_via_local_llama(&system_prompt, &user_prompt, 2048, false).await
+        {
+            return CleanupOutcome {
+                text,
+                ms,
+                used_ai_cleanup: true,
+                provider_label: "Qwen3 Lokal".to_string(),
+                model_name: Some(config.selected_llm_model.clone()),
+            };
+        }
+        if has_openrouter {
+            if let Ok((text, ms, model)) =
+                chat_via_openrouter(&system_prompt, &user_prompt, config, 2048, false).await
+            {
+                return CleanupOutcome {
+                    text,
+                    ms,
+                    used_ai_cleanup: true,
+                    provider_label: "OpenRouter".to_string(),
+                    model_name: Some(model),
+                };
+            }
+        }
+    }
+
+    CleanupOutcome {
+        text: selected_text.to_string(),
+        ms: 0,
+        used_ai_cleanup: false,
+        provider_label: "Kein KI-Modell".to_string(),
+        model_name: None,
+    }
+}
+
+fn build_glossary_block(dictionary: &[DictionaryTerm]) -> String {
+    let mut glossary_block = String::new();
+    if !dictionary.is_empty() {
+        glossary_block.push_str("\n\n<glossary>\n");
+        for item in dictionary {
+            if item.hint.is_empty() {
+                glossary_block.push_str(&format!("- {}\n", item.term));
+            } else {
+                glossary_block.push_str(&format!("- {} ({})\n", item.term, item.hint));
+            }
+        }
+        glossary_block.push_str("</glossary>");
+    }
+    glossary_block
+}
+
+fn build_command_system_prompt(dictionary: &[DictionaryTerm]) -> String {
+    format!(
+        "You are Onda Command Mode. Transform the user's selected text strictly according to their spoken instruction. Output ONLY the transformed text with no commentary or quotes.{}",
+        build_glossary_block(dictionary)
+    )
 }
 
 fn run_instant_cleanup(raw_text: &str, dictionary: &[DictionaryTerm]) -> CleanupOutcome {
@@ -317,19 +436,29 @@ fn run_instant_cleanup(raw_text: &str, dictionary: &[DictionaryTerm]) -> Cleanup
     }
 }
 
-fn build_cleanup_system_prompt(level: CleanupLevel, dictionary: &[DictionaryTerm]) -> String {
-    let mut glossary_block = String::new();
-    if !dictionary.is_empty() {
-        glossary_block.push_str("\n\n<glossary>\n");
-        for item in dictionary {
-            if item.hint.is_empty() {
-                glossary_block.push_str(&format!("- {}\n", item.term));
-            } else {
-                glossary_block.push_str(&format!("- {} ({})\n", item.term, item.hint));
-            }
-        }
-        glossary_block.push_str("</glossary>");
+fn tone_guidance(tone: AppTone, custom_instruction: Option<&str>) -> String {
+    let base = match tone {
+        AppTone::Technical => "\n- Style (Technical): Preserve code terms, camelCase, snake_case, filenames, paths, and CLI flags verbatim; use markdown backticks for inline code or commands when appropriate.",
+        AppTone::Casual => "\n- Style (Casual): Natural, relaxed, concise chat tone; avoid stiff or overly formal email phrasing.",
+        AppTone::Professional => "\n- Style (Professional): Crisp, well-structured email/document tone with clean paragraphs.",
+        AppTone::Default => "\n- Style (Default): Balanced, clean natural prose.",
+    };
+
+    if let Some(instr) = custom_instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{}\n- Custom style instruction: {}", base, instr)
+    } else {
+        base.to_string()
     }
+}
+
+fn build_cleanup_system_prompt(
+    level: CleanupLevel,
+    dictionary: &[DictionaryTerm],
+    tone: AppTone,
+    custom_instruction: Option<&str>,
+) -> String {
+    let glossary_block = build_glossary_block(dictionary);
+    let tone_block = tone_guidance(tone, custom_instruction);
 
     match level {
         CleanupLevel::Light => format!(
@@ -338,10 +467,10 @@ Clean up the user's raw speech transcript with LIGHT editing:\n\
 - Remove filler words (äh, ähm, halt, quasi, um, uh, like when used as filler).\n\
 - Resolve obvious spoken self-corrections (e.g. 'Dienstag, ne warte, Mittwoch' -> 'Mittwoch').\n\
 - Fix capitalization, punctuation, and German compound words.\n\
-- Preserve the speaker's exact wording, language, tone, and English technical terms.\n\
+- Preserve the speaker's exact wording, language, tone, and English technical terms.{}\n\
 - Never translate, never answer questions inside the dictation, never add commentary or quotes.\n\
 - Output ONLY the cleaned text.{}",
-            glossary_block
+            tone_block, glossary_block
         ),
         CleanupLevel::Polished => format!(
             "You are Onda, an ultra-accurate dictation editor for German and English (including mixed Denglisch). \
@@ -349,19 +478,21 @@ Clean up the user's raw speech transcript into crisp, publication-ready text:\n\
 - Remove all filler words, false starts, stutters, and repetitions.\n\
 - Resolve self-corrections cleanly.\n\
 - Smooth awkward spoken phrasing into clear, natural written prose while preserving 100% of the speaker's meaning and language.\n\
-- Format clear lists or paragraphs if the speaker naturally listed points.\n\
+- Format clear lists or paragraphs if the speaker naturally listed points.{}\n\
 - Never translate, never answer questions inside the dictation, never add commentary or quotes.\n\
 - Output ONLY the polished text.{}",
-            glossary_block
+            tone_block, glossary_block
         ),
         CleanupLevel::Raw => String::new(),
     }
 }
 
-async fn cleanup_via_openrouter(
-    raw_text: &str,
+async fn chat_via_openrouter(
+    system_prompt: &str,
+    user_content: &str,
     config: &OndaConfig,
-    dictionary: &[DictionaryTerm],
+    max_tokens: u32,
+    strip_quotes: bool,
 ) -> Result<(String, u64, String), String> {
     let started = Instant::now();
     let client = shared_http_client();
@@ -371,15 +502,13 @@ async fn cleanup_via_openrouter(
         config.openrouter_model.trim().to_string()
     };
 
-    let system_prompt = build_cleanup_system_prompt(config.cleanup_level, dictionary);
-
     let payload = json!({
         "model": model,
         "temperature": 0.0,
-        "max_tokens": 512,
+        "max_tokens": max_tokens,
         "messages": [
             { "role": "system", "content": system_prompt },
-            { "role": "user", "content": raw_text }
+            { "role": "user", "content": user_content }
         ]
     });
 
@@ -388,7 +517,7 @@ async fn cleanup_via_openrouter(
         .bearer_auth(config.openrouter_api_key.trim())
         .header("HTTP-Referer", "https://github.com/c3dn/onda")
         .header("X-Title", "Onda")
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(18))
         .json(&payload)
         .send()
         .await
@@ -406,35 +535,39 @@ async fn cleanup_via_openrouter(
     let content = parsed
         .choices
         .first()
-        .map(|c| strip_think_tags(&c.message.content))
-        .unwrap_or_else(|| raw_text.to_string());
+        .map(|c| {
+            if strip_quotes {
+                strip_think_tags(&c.message.content)
+            } else {
+                strip_think_tags_only(&c.message.content)
+            }
+        })
+        .unwrap_or_default();
 
-    let final_text = if content.is_empty() {
-        raw_text.to_string()
-    } else {
-        content
-    };
+    if content.is_empty() {
+        return Err("Leere OpenRouter-Antwort".to_string());
+    }
 
-    Ok((final_text, started.elapsed().as_millis() as u64, model))
+    Ok((content, started.elapsed().as_millis() as u64, model))
 }
 
-async fn cleanup_via_local_llama(
-    raw_text: &str,
-    level: CleanupLevel,
-    dictionary: &[DictionaryTerm],
+async fn chat_via_local_llama(
+    system_prompt: &str,
+    user_content: &str,
+    max_tokens: u32,
+    strip_quotes: bool,
 ) -> Result<(String, u64), String> {
     let started = Instant::now();
     let client = shared_http_client();
-    let system_prompt = build_cleanup_system_prompt(level, dictionary);
 
     let payload = json!({
         "model": "local-cleanup",
         "temperature": 0.0,
-        "max_tokens": 1024,
+        "max_tokens": max_tokens,
         "chat_template_kwargs": { "enable_thinking": false },
         "messages": [
             { "role": "system", "content": system_prompt },
-            { "role": "user", "content": raw_text }
+            { "role": "user", "content": user_content }
         ]
     });
 
@@ -459,16 +592,43 @@ async fn cleanup_via_local_llama(
     let content = parsed
         .choices
         .first()
-        .map(|c| strip_think_tags(&c.message.content))
-        .unwrap_or_else(|| raw_text.to_string());
+        .map(|c| {
+            if strip_quotes {
+                strip_think_tags(&c.message.content)
+            } else {
+                strip_think_tags_only(&c.message.content)
+            }
+        })
+        .unwrap_or_default();
 
-    let final_text = if content.is_empty() {
-        raw_text.to_string()
-    } else {
-        content
-    };
+    if content.is_empty() {
+        return Err("Leere Cleanup-Antwort".to_string());
+    }
 
-    Ok((final_text, started.elapsed().as_millis() as u64))
+    Ok((content, started.elapsed().as_millis() as u64))
+}
+
+async fn cleanup_via_openrouter(
+    raw_text: &str,
+    config: &OndaConfig,
+    dictionary: &[DictionaryTerm],
+    tone: AppTone,
+    custom_instruction: Option<&str>,
+) -> Result<(String, u64, String), String> {
+    let system_prompt =
+        build_cleanup_system_prompt(config.cleanup_level, dictionary, tone, custom_instruction);
+    chat_via_openrouter(&system_prompt, raw_text, config, 512, true).await
+}
+
+async fn cleanup_via_local_llama(
+    raw_text: &str,
+    level: CleanupLevel,
+    dictionary: &[DictionaryTerm],
+    tone: AppTone,
+    custom_instruction: Option<&str>,
+) -> Result<(String, u64), String> {
+    let system_prompt = build_cleanup_system_prompt(level, dictionary, tone, custom_instruction);
+    chat_via_local_llama(&system_prompt, raw_text, 1024, true).await
 }
 
 /// Zero-latency (< 1 ms, 0 MB VRAM) deterministic cleanup in pure Rust:
@@ -821,6 +981,15 @@ fn replace_phrase_case_insensitive(text: &str, trigger: &str, replacement: &str)
     out
 }
 
+pub fn calculate_wpm(text: &str, duration_ms: u64) -> u32 {
+    if duration_ms < 500 {
+        return 0;
+    }
+    let word_count = text.split_whitespace().count();
+    ((word_count as f64) / (duration_ms as f64 / 60_000.0)).round() as u32
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn build_entry(
     audio: &RecordedAudio,
     raw_text: String,
@@ -828,11 +997,21 @@ pub fn build_entry(
     stt_ms: u64,
     config: &OndaConfig,
     is_sandbox: bool,
+    active_app: Option<String>,
+    applied_tone: AppTone,
+    is_command_mode: bool,
 ) -> DictationEntry {
     let stt_model = match config.stt_provider {
         SttProvider::Groq => "whisper-large-v3-turbo".to_string(),
         SttProvider::Local => config.selected_stt_model.clone(),
     };
+
+    let spoken_for_wpm = if is_command_mode {
+        raw_text.as_str()
+    } else {
+        cleanup.text.as_str()
+    };
+    let wpm = calculate_wpm(spoken_for_wpm, audio.duration_ms);
 
     DictationEntry {
         id: Uuid::new_v4().to_string(),
@@ -853,6 +1032,10 @@ pub fn build_entry(
         is_sandbox,
         stt_provider_label: stt_provider_label(config),
         cleanup_provider_label: cleanup.provider_label,
+        active_app,
+        applied_tone,
+        is_command_mode,
+        wpm,
     }
 }
 
@@ -872,7 +1055,7 @@ fn sanitize_whisper_text(text: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn strip_think_tags(text: &str) -> String {
+fn strip_think_tags_only(text: &str) -> String {
     let mut s = text.trim().to_string();
     while let (Some(start), Some(end)) = (s.find("<think>"), s.find("</think>")) {
         if end > start {
@@ -881,7 +1064,14 @@ fn strip_think_tags(text: &str) -> String {
             break;
         }
     }
-    s.trim().trim_matches('"').trim().to_string()
+    s.trim().to_string()
+}
+
+fn strip_think_tags(text: &str) -> String {
+    strip_think_tags_only(text)
+        .trim_matches('"')
+        .trim()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -944,6 +1134,11 @@ mod tests {
         assert_eq!(cfg.openrouter_model, "google/gemini-2.5-flash-lite");
         assert_eq!(cfg.idle_unload_minutes, 5);
         assert!(cfg.streaming_enabled);
+        assert_eq!(cfg.command_hotkey, "Control+Shift+Space");
+        assert!(cfg.command_mode_enabled);
+        assert!(!cfg.whisper_mode);
+        assert!(cfg.app_aware_styles);
+        assert_eq!(cfg.app_style_rules.len(), 3);
     }
 
     #[test]
@@ -970,5 +1165,35 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy history must load");
         assert_eq!(entry.stt_provider_label, "");
         assert_eq!(entry.cleanup_provider_label, "");
+        assert_eq!(entry.active_app, None);
+        assert_eq!(entry.applied_tone, AppTone::Default);
+        assert!(!entry.is_command_mode);
+        assert_eq!(entry.wpm, 0);
+    }
+
+    #[test]
+    fn calculates_wpm_accurately_and_ignores_short_clips() {
+        // 15 words in 6_000 ms (0.1 min) => 150 WPM
+        let text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen";
+        assert_eq!(calculate_wpm(text, 6_000), 150);
+
+        // Under 500 ms => 0
+        assert_eq!(calculate_wpm("hello world", 499), 0);
+
+        // Empty text => 0
+        assert_eq!(calculate_wpm("   ", 5_000), 0);
+    }
+
+    #[test]
+    fn cleanup_system_prompt_injects_tone_and_custom_instruction() {
+        let prompt = build_cleanup_system_prompt(
+            CleanupLevel::Light,
+            &[],
+            AppTone::Technical,
+            Some("Prefer Rust idioms"),
+        );
+        assert!(prompt.contains("camelCase"));
+        assert!(prompt.contains("snake_case"));
+        assert!(prompt.contains("Prefer Rust idioms"));
     }
 }

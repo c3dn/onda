@@ -12,6 +12,7 @@ import {
   Lock,
   Mic,
   RefreshCw,
+  Volume1,
   Zap,
 } from "lucide-react";
 import { ondaApi } from "../lib/tauri";
@@ -27,6 +28,7 @@ import type {
   OndaConfig,
   SttProvider,
 } from "../types/onda";
+import { HotkeyRecorder } from "./HotkeyRecorder";
 import { LiveWaveform, OndaMark } from "./OndaMark";
 
 interface OnboardingWizardProps {
@@ -47,15 +49,144 @@ const OPENROUTER_MODELS = [
   { id: "anthropic/claude-haiku-4.5", label: "Claude Haiku 4.5 · Natürlich" },
 ];
 
-const HOTKEY_PRESETS = [
-  { value: "Alt+Space", label: "Alt + Space", hint: "Standard, schnell erreichbar" },
-  { value: "Ctrl+Shift+Space", label: "Ctrl + Shift + Space", hint: "Konfliktfrei in IDEs & Spielen" },
-  { value: "Alt+Shift+D", label: "Alt + Shift + D", hint: "Einhand-Kombination" },
-  { value: "F9", label: "F9", hint: "Dedizierte Einzeltaste" },
-];
-
 const SANDBOX_PROMPT =
   "Hey, wir treffen uns morgen, ne warte, übermorgen um 14 Uhr wegen dem Onda Release.";
+
+function getOnboardingHotkeyPresets(platform: string): { value: string; label: string }[] {
+  return [
+    { value: "ControlRight", label: "Rechts-Strg" },
+    {
+      value: "Control+Super",
+      label: platform === "macos" ? "Strg + ⌘" : "Strg + Win",
+    },
+    { value: "Control+Space", label: "Strg + Space" },
+    { value: "Alt+Space", label: "Alt + Space" },
+    { value: "Mouse4", label: "Maus 4" },
+  ];
+}
+
+function formatHotkeyToken(token: string, platform: string): string {
+  const trimmed = token.trim();
+  const isMac = platform === "macos";
+
+  switch (trimmed.toLowerCase()) {
+    case "controlright":
+    case "ctrlright":
+    case "rcontrol":
+    case "rctrl":
+      return "Rechts-Strg";
+    case "controlleft":
+    case "ctrlleft":
+    case "lcontrol":
+    case "lctrl":
+      return "Links-Strg";
+    case "altright":
+    case "optionright":
+    case "ralt":
+    case "altgr":
+      return isMac ? "Rechts-⌥" : "AltGr";
+    case "altleft":
+    case "optionleft":
+    case "lalt":
+      return isMac ? "Links-⌥" : "Links-Alt";
+    case "shiftright":
+    case "rshift":
+      return "Rechts-Shift";
+    case "shiftleft":
+    case "lshift":
+      return "Links-Shift";
+    case "superright":
+    case "metaright":
+    case "commandright":
+    case "rwin":
+      return isMac ? "Rechts-⌘" : "Rechts-Win";
+    case "superleft":
+    case "metaleft":
+    case "commandleft":
+    case "lwin":
+      return isMac ? "Links-⌘" : "Links-Win";
+    case "control":
+    case "ctrl":
+      return "Strg";
+    case "alt":
+    case "option":
+    case "opt":
+      return isMac ? "⌥" : "Alt";
+    case "shift":
+      return "Shift";
+    case "super":
+    case "meta":
+    case "command":
+    case "cmd":
+    case "win":
+      return isMac ? "⌘" : "Win";
+    case "mouse4":
+    case "xbutton1":
+    case "mouseback":
+      return "Maus 4";
+    case "mouse5":
+    case "xbutton2":
+    case "mouseforward":
+      return "Maus 5";
+    case "capslock":
+    case "caps":
+      return "Feststell";
+    case "space":
+    case "spacebar":
+      return "Space";
+    case "tab":
+      return "Tab";
+    case "enter":
+    case "return":
+      return "Enter";
+    case "backspace":
+      return "Backspace";
+    case "escape":
+    case "esc":
+      return "Esc";
+    case "delete":
+    case "del":
+      return "Entf";
+    case "insert":
+    case "ins":
+      return "Einfg";
+    case "home":
+      return "Pos1";
+    case "end":
+      return "Ende";
+    case "pageup":
+    case "pgup":
+      return "Bild ↑";
+    case "pagedown":
+    case "pgdn":
+      return "Bild ↓";
+    case "arrowup":
+    case "up":
+      return "↑";
+    case "arrowdown":
+    case "down":
+      return "↓";
+    case "arrowleft":
+    case "left":
+      return "←";
+    case "arrowright":
+    case "right":
+      return "→";
+    default:
+      if (/^Key[A-Z]$/.test(trimmed)) return trimmed.slice(3);
+      if (/^Digit[0-9]$/.test(trimmed)) return trimmed.slice(5);
+      return trimmed;
+  }
+}
+
+function formatHotkeyLabel(hotkey: string, platform: string): string {
+  const tokens = hotkey
+    .split("+")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return hotkey;
+  return tokens.map((token) => formatHotkeyToken(token, platform)).join(" + ");
+}
 
 function detectInitialProfile(config: OndaConfig): SpeedProfile {
   const stt = config.sttProvider ?? "local";
@@ -379,6 +510,8 @@ export function OnboardingWizard({
     : hardware.summaryBadge;
 
   const stepLabels = ["Speed-Profil", "Einrichtung", "Mikrofon & Hotkey", "Live-Sandbox"];
+  const hotkeyPresets = getOnboardingHotkeyPresets(hardware.os);
+  const formattedHotkey = formatHotkeyLabel(config.hotkey, hardware.os);
 
   return (
     <div
@@ -1031,6 +1164,46 @@ export function OnboardingWizard({
                     <span>{micError}</span>
                   </div>
                 )}
+
+                {/* Whisper-Mode Note & Quick Toggle */}
+                <div className="pt-3 onda-hairline-t flex items-center justify-between gap-4">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <Volume1
+                      size={14}
+                      strokeWidth={1.75}
+                      className="shrink-0 mt-[3px]"
+                      style={{
+                        color: config.whisperMode ? "var(--accent)" : "var(--ink-tertiary)",
+                      }}
+                      aria-hidden="true"
+                    />
+                    <p
+                      id="onboarding-whisper-label"
+                      className="text-[12.5px] m-0 leading-relaxed"
+                      style={{ color: "var(--ink-secondary)" }}
+                    >
+                      <span className="font-medium" style={{ color: "var(--ink-primary)" }}>
+                        Flüstermodus
+                      </span>{" "}
+                      – hebt leise Sprache vor der Transkription an (auch jederzeit im Hub umschaltbar).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(config.whisperMode)}
+                    aria-labelledby="onboarding-whisper-label"
+                    onClick={() =>
+                      onConfigChange({
+                        ...config,
+                        whisperMode: !config.whisperMode,
+                      })
+                    }
+                    className="onda-switch"
+                  >
+                    <span className="onda-switch-thumb" />
+                  </button>
+                </div>
               </div>
 
               {/* Hotkey Row */}
@@ -1039,7 +1212,7 @@ export function OnboardingWizard({
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-2 text-[14px] font-medium">
                       <Keyboard size={15} strokeWidth={1.75} style={{ color: "var(--ink-secondary)" }} aria-hidden="true" />
-                      <span>Globaler Hotkey</span>
+                      <span id="onboarding-hotkey-label">Globaler Hotkey</span>
                     </div>
 
                     <div className="onda-segmented">
@@ -1073,29 +1246,18 @@ export function OnboardingWizard({
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {HOTKEY_PRESETS.map((preset) => {
-                    const active = config.hotkey === preset.value;
-                    return (
-                      <button
-                        key={preset.value}
-                        type="button"
-                        onClick={() => updateHotkey(preset.value)}
-                        aria-pressed={active}
-                        className={`flex items-center justify-between px-3.5 py-2.5 rounded-[6px] text-left cursor-pointer border transition-[background-color,border-color,transform] duration-150 active:scale-[0.98] ${
-                          active
-                            ? "bg-[var(--bg-surface)] border-[var(--border-emphasis)]"
-                            : "bg-transparent border-[var(--border-hairline)] hover:bg-[var(--bg-surface)] hover:border-[var(--border-subtle)]"
-                        }`}
-                      >
-                        <span className="text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
-                          {preset.hint}
-                        </span>
-                        <span className="onda-kbd">{preset.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <HotkeyRecorder
+                  value={config.hotkey}
+                  onChange={(hotkey: string) => {
+                    void updateHotkey(hotkey);
+                  }}
+                  presets={hotkeyPresets}
+                  conflictHotkey={config.commandModeEnabled ? config.commandHotkey : undefined}
+                  conflictLabel="Befehlsmodus-Hotkey"
+                  platform={hardware.os}
+                  id="onboarding-hotkey-recorder"
+                  ariaLabelledBy="onboarding-hotkey-label"
+                />
               </div>
             </div>
 
@@ -1116,7 +1278,23 @@ export function OnboardingWizard({
                 Probier deinen ersten Satz.
               </h1>
               <p className="text-[14px] leading-relaxed max-w-[64ch] m-0" style={{ color: "var(--ink-secondary)" }}>
-                Halte <span className="onda-kbd mx-1">{config.hotkey}</span> oder den Button unten und sprich diesen Satz:
+                {config.hotkeyMode === "toggle" ? (
+                  <>
+                    Drücke{" "}
+                    <span className="onda-kbd mx-1" title={config.hotkey}>
+                      {formattedHotkey}
+                    </span>{" "}
+                    oder halte den Button unten und sprich diesen Satz:
+                  </>
+                ) : (
+                  <>
+                    Halte{" "}
+                    <span className="onda-kbd mx-1" title={config.hotkey}>
+                      {formattedHotkey}
+                    </span>{" "}
+                    oder den Button unten und sprich diesen Satz:
+                  </>
+                )}
                 <span className="block mt-1.5 italic" style={{ color: "var(--ink-primary)" }}>
                   „{SANDBOX_PROMPT}“
                 </span>
@@ -1263,6 +1441,7 @@ export function OnboardingWizard({
                     <span style={{ color: "var(--signal-ok)" }}>
                       · Gesamt {sandboxEntry.totalMs} ms
                     </span>
+                    {sandboxEntry.wpm > 0 && <span>· {sandboxEntry.wpm} WPM</span>}
                   </div>
                 )}
               </div>

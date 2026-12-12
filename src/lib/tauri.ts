@@ -45,6 +45,7 @@ export const ondaApi = {
   stopDictation: () => invoke<DictationEntry | null>("stop_dictation"),
   cancelDictation: () => invoke<void>("cancel_dictation"),
   setSandboxMode: (active: boolean) => invoke<void>("set_sandbox_mode", { active }),
+  pauseHotkeys: (paused: boolean) => invoke<void>("pause_hotkeys", { paused }),
   getHistory: () => invoke<DictationEntry[]>("get_history"),
   toggleUndoAiEdit: (id: string) => invoke<DictationEntry | null>("toggle_undo_ai_edit", { id }),
   deleteHistoryEntry: (id: string) => invoke<void>("delete_history_entry", { id }),

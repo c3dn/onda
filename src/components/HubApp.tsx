@@ -3,9 +3,11 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Activity,
   AlertTriangle,
+  AppWindow,
   ArrowUpCircle,
   BookA,
   Check,
+  Command,
   Copy,
   Cpu,
   Download,
@@ -13,6 +15,7 @@ import {
   Loader2,
   Mic,
   Moon,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -20,11 +23,15 @@ import {
   Settings,
   Square,
   Sun,
+  Terminal,
   Trash2,
+  Volume1,
   Zap,
 } from "lucide-react";
 import { ondaApi } from "../lib/tauri";
 import type {
+  AppStyleRule,
+  AppTone,
   CleanupLevel,
   CleanupProvider,
   DictationEntry,
@@ -41,9 +48,10 @@ import type {
   SttProvider,
   UpdateInfo,
 } from "../types/onda";
+import { HotkeyRecorder, formatHotkeyLabel, type HotkeyPreset } from "./HotkeyRecorder";
 import { OndaMark } from "./OndaMark";
 
-type NavTab = "activity" | "dictionary" | "snippets" | "models" | "settings";
+type NavTab = "activity" | "dictionary" | "snippets" | "styles" | "models" | "settings";
 
 interface HubAppProps {
   hardware: HardwareInfo;
@@ -110,6 +118,132 @@ const UNLOAD_OPTIONS = [
   { value: 5, label: "5 Min." },
   { value: 15, label: "15 Min." },
 ];
+
+const BASELINE_TYPING_WPM = 42;
+
+const APP_TONE_OPTIONS: { value: AppTone; label: string; hint: string }[] = [
+  { value: "default", label: "Standard", hint: "Normale Bereinigung" },
+  { value: "casual", label: "Locker", hint: "Kurz, direkt, ohne Steifheit" },
+  { value: "professional", label: "Professionell", hint: "Höflich, strukturiert, präzise" },
+  {
+    value: "technical",
+    label: "Technisch",
+    hint: "Fachbegriffe, Code-Namen & Kürzel erhalten",
+  },
+];
+
+const APP_TONE_LABELS: Record<AppTone, string> = {
+  default: "Standard",
+  casual: "Locker",
+  professional: "Professionell",
+  technical: "Technisch",
+};
+
+const DEFAULT_APP_STYLE_RULES: AppStyleRule[] = [
+  {
+    id: "default-code",
+    label: "Code & IDEs",
+    appPattern: "code,cursor,antigravity,windowsterminal,wt,iterm2,warp,idea,zed",
+    tone: "technical",
+    customInstruction: "",
+  },
+  {
+    id: "default-chat",
+    label: "Chat & Messaging",
+    appPattern: "slack,discord,whatsapp,telegram,teams,messages",
+    tone: "casual",
+    customInstruction: "",
+  },
+  {
+    id: "default-mail",
+    label: "E-Mail & Dokumente",
+    appPattern: "outlook,mail,thunderbird,superhuman,notion,word",
+    tone: "professional",
+    customInstruction: "",
+  },
+];
+
+const COMMAND_HOTKEY_PRESETS: HotkeyPreset[] = [
+  { value: "Control+Shift+Space", label: "Strg + Shift + Space" },
+  { value: "Alt+Shift+E", label: "Alt + Shift + E" },
+  { value: "Mouse5", label: "Maus 5" },
+];
+
+function getDictationHotkeyPresets(os: string): HotkeyPreset[] {
+  return [
+    { value: "ControlRight", label: "Rechts-Strg" },
+    { value: "Control+Super", label: os === "macos" ? "Strg + ⌘" : "Strg + Win" },
+    { value: "Control+Space", label: "Strg + Space" },
+    { value: "Alt+Space", label: "Alt + Space" },
+    { value: "Mouse4", label: "Maus 4" },
+  ];
+}
+
+const KNOWN_APP_LABELS: Record<string, string> = {
+  code: "VS Code",
+  windowsterminal: "Terminal",
+  wt: "Terminal",
+  iterm2: "iTerm2",
+  warp: "Warp",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  zed: "Zed",
+  idea: "IntelliJ IDEA",
+  idea64: "IntelliJ IDEA",
+  outlook: "Outlook",
+  olk: "Outlook",
+  thunderbird: "Thunderbird",
+  superhuman: "Superhuman",
+  mail: "Mail",
+  "ms-teams": "Teams",
+  teams: "Teams",
+  slack: "Slack",
+  discord: "Discord",
+  whatsapp: "WhatsApp",
+  telegram: "Telegram",
+  messages: "Messages",
+  notion: "Notion",
+  word: "Word",
+  winword: "Word",
+  chrome: "Chrome",
+  msedge: "Edge",
+  firefox: "Firefox",
+  figma: "Figma",
+  linear: "Linear",
+  obsidian: "Obsidian",
+};
+
+function formatActiveAppName(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/\.exe$/i, "");
+  if (!cleaned) return null;
+  const known = KNOWN_APP_LABELS[cleaned.toLowerCase()];
+  if (known) return known;
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+function normalizeAppPattern(raw: string): string {
+  return raw
+    .split(",")
+    .map((token) => token.trim())
+    .filter(Boolean)
+    .join(",");
+}
+
+function formatAppPatternDisplay(raw: string): string {
+  return raw
+    .split(",")
+    .map((token) => token.trim())
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function createRuleId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `rule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
 
 function getTimeGreeting(): string {
   const hour = new Date().getHours();
@@ -203,6 +337,12 @@ export function HubApp({
   const [newReplacement, setNewReplacement] = useState("");
   const [submittingSnippet, setSubmittingSnippet] = useState(false);
 
+  // App style rule form
+  const [newRuleLabel, setNewRuleLabel] = useState("");
+  const [newRulePattern, setNewRulePattern] = useState("");
+  const [newRuleTone, setNewRuleTone] = useState<AppTone>("professional");
+  const [newRuleInstruction, setNewRuleInstruction] = useState("");
+
   // Model download / removal / restart state
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
@@ -238,7 +378,17 @@ export function HubApp({
   const groqApiKey = config.groqApiKey ?? "";
   const idleUnloadMinutes = config.idleUnloadMinutes ?? 5;
   const streamingEnabled = config.streamingEnabled ?? true;
+  const whisperMode = config.whisperMode ?? false;
+  const commandModeEnabled = config.commandModeEnabled ?? true;
+  const commandHotkey = config.commandHotkey || "Control+Shift+Space";
+  const appAwareStyles = config.appAwareStyles ?? true;
+  const appStyleRules = config.appStyleRules ?? DEFAULT_APP_STYLE_RULES;
   const usesLocalEngine = sttProvider === "local" || cleanupProvider === "local";
+
+  const dictationHotkeyPresets = useMemo(
+    () => getDictationHotkeyPresets(hardware.os),
+    [hardware.os],
+  );
 
   const isCustomOpenRouterModel = !OPENROUTER_PRESETS.some((p) => p.id === openrouterModel);
   const [customModelMode, setCustomModelMode] = useState<boolean>(isCustomOpenRouterModel);
@@ -252,12 +402,23 @@ export function HubApp({
       history.length > 0
         ? Math.round(history.reduce((acc, h) => acc + h.totalMs, 0) / history.length)
         : 0;
+    const todayWpmEntries = todayEntries.filter((h) => (h.wpm ?? 0) > 0);
+    const allWpmEntries = history.filter((h) => (h.wpm ?? 0) > 0);
+    const wpmScope =
+      todayWords > 0 && todayWpmEntries.length > 0 ? todayWpmEntries : allWpmEntries;
+    const avgWpm =
+      wpmScope.length > 0
+        ? Math.round(wpmScope.reduce((acc, h) => acc + (h.wpm ?? 0), 0) / wpmScope.length)
+        : 0;
+    const speedMultiplier = avgWpm > 0 ? avgWpm / BASELINE_TYPING_WPM : 0;
     return {
       count: history.length,
       todayCount: todayEntries.length,
       todayWords,
       totalWords,
       avgMs,
+      avgWpm,
+      speedMultiplier,
     };
   }, [history]);
 
@@ -352,6 +513,50 @@ export function HubApp({
     } finally {
       setSubmittingSnippet(false);
     }
+  };
+
+  const handleAddStyleRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const label = newRuleLabel.trim();
+    const appPattern = normalizeAppPattern(newRulePattern);
+    if (!label || !appPattern) return;
+    const nextRule: AppStyleRule = {
+      id: createRuleId(),
+      label,
+      appPattern,
+      tone: newRuleTone,
+      customInstruction: newRuleInstruction.trim(),
+    };
+    setNewRuleLabel("");
+    setNewRulePattern("");
+    setNewRuleInstruction("");
+    await onConfigChange({
+      ...config,
+      appStyleRules: [...appStyleRules, nextRule],
+    });
+  };
+
+  const handleUpdateStyleRule = async (updated: AppStyleRule) => {
+    const nextRules = appStyleRules.map((r) => (r.id === updated.id ? updated : r));
+    await onConfigChange({
+      ...config,
+      appStyleRules: nextRules,
+    });
+  };
+
+  const handleDeleteStyleRule = async (id: string) => {
+    const nextRules = appStyleRules.filter((r) => r.id !== id);
+    await onConfigChange({
+      ...config,
+      appStyleRules: nextRules,
+    });
+  };
+
+  const handleRestoreDefaultRules = async () => {
+    await onConfigChange({
+      ...config,
+      appStyleRules: DEFAULT_APP_STYLE_RULES,
+    });
   };
 
   const handleDownloadModel = async (id: string) => {
@@ -465,6 +670,7 @@ export function HubApp({
     { id: "activity", label: "Verlauf", icon: <Activity size={15} strokeWidth={1.75} /> },
     { id: "dictionary", label: "Wörterbuch", icon: <BookA size={15} strokeWidth={1.75} /> },
     { id: "snippets", label: "Snippets", icon: <Zap size={15} strokeWidth={1.75} /> },
+    { id: "styles", label: "Stil & Apps", icon: <AppWindow size={15} strokeWidth={1.75} /> },
     { id: "models", label: "Modelle & Engine", icon: <Cpu size={15} strokeWidth={1.75} /> },
     { id: "settings", label: "Einstellungen", icon: <Settings size={15} strokeWidth={1.75} /> },
   ];
@@ -756,49 +962,80 @@ export function HubApp({
                     </h1>
                     <p className="text-[13px] m-0" style={{ color: "var(--ink-secondary)" }}>
                       {stats.count > 0 ? (
-                        stats.todayWords > 0 ? (
-                          <>
-                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
-                              {stats.todayCount.toLocaleString("de-DE")}
-                            </span>{" "}
-                            {stats.todayCount === 1 ? "Diktat" : "Diktate"}
-                            <span className="mx-2" style={{ color: "var(--ink-tertiary)" }}>
-                              ·
+                        <>
+                          {stats.todayWords > 0 ? (
+                            <>
+                              <span
+                                className="font-mono-num"
+                                style={{ color: "var(--ink-primary)" }}
+                              >
+                                {stats.todayWords.toLocaleString("de-DE")}
+                              </span>{" "}
+                              Wörter heute
+                            </>
+                          ) : (
+                            <>
+                              <span
+                                className="font-mono-num"
+                                style={{ color: "var(--ink-primary)" }}
+                              >
+                                {stats.totalWords.toLocaleString("de-DE")}
+                              </span>{" "}
+                              Wörter gesamt
+                            </>
+                          )}
+                          {stats.avgWpm > 0 && (
+                            <>
+                              <span
+                                className="mx-1.5"
+                                aria-hidden="true"
+                                style={{ color: "var(--ink-tertiary)" }}
+                              >
+                                ·
+                              </span>
+                              <span
+                                className="font-mono-num"
+                                style={{ color: "var(--ink-primary)" }}
+                              >
+                                {stats.avgWpm.toLocaleString("de-DE")}
+                              </span>{" "}
+                              WPM
+                            </>
+                          )}
+                          {stats.speedMultiplier >= 1.1 && (
+                            <span title="Basis: Ø 42 WPM Tastatur-Tippgeschwindigkeit">
+                              <span
+                                className="mx-1.5"
+                                aria-hidden="true"
+                                style={{ color: "var(--ink-tertiary)" }}
+                              >
+                                ·
+                              </span>
+                              <span
+                                className="font-mono-num"
+                                style={{ color: "var(--ink-primary)" }}
+                              >
+                                {stats.speedMultiplier.toLocaleString("de-DE", {
+                                  minimumFractionDigits: 1,
+                                  maximumFractionDigits: 1,
+                                })}
+                                ×
+                              </span>{" "}
+                              schneller
                             </span>
-                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
-                              {stats.todayWords.toLocaleString("de-DE")}
-                            </span>{" "}
-                            Wörter heute
-                            <span className="mx-2" style={{ color: "var(--ink-tertiary)" }}>
-                              ·
-                            </span>
-                            Ø{" "}
-                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
-                              {formatAvgMs(stats.avgMs)}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
-                              {stats.count.toLocaleString("de-DE")}
-                            </span>{" "}
-                            {stats.count === 1 ? "Diktat" : "Diktate"}
-                            <span className="mx-2" style={{ color: "var(--ink-tertiary)" }}>
-                              ·
-                            </span>
-                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
-                              {stats.totalWords.toLocaleString("de-DE")}
-                            </span>{" "}
-                            Wörter gesamt
-                            <span className="mx-2" style={{ color: "var(--ink-tertiary)" }}>
-                              ·
-                            </span>
-                            Ø{" "}
-                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
-                              {formatAvgMs(stats.avgMs)}
-                            </span>
-                          </>
-                        )
+                          )}
+                          <span
+                            className="mx-1.5"
+                            aria-hidden="true"
+                            style={{ color: "var(--ink-tertiary)" }}
+                          >
+                            ·
+                          </span>
+                          Ø{" "}
+                          <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
+                            {formatAvgMs(stats.avgMs)}
+                          </span>
+                        </>
                       ) : (
                         <span>Bereit für dein nächstes Diktat.</span>
                       )}
@@ -859,6 +1096,22 @@ export function HubApp({
 
                     <button
                       type="button"
+                      aria-pressed={whisperMode}
+                      data-active={whisperMode ? "true" : "false"}
+                      onClick={() => onConfigChange({ ...config, whisperMode: !whisperMode })}
+                      title="Flüstermodus – hebt leise Sprache und Flüstern vor der Transkription an"
+                      className={`h-8 px-2.5 rounded-[6px] inline-flex items-center gap-1.5 text-[12px] font-medium border cursor-pointer whitespace-nowrap transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98] ${
+                        whisperMode
+                          ? "bg-[var(--accent-soft)] border-[var(--accent-ring)] text-[var(--accent)]"
+                          : "bg-transparent border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-raised)] hover:border-[var(--border-emphasis)] hover:text-[var(--ink-primary)]"
+                      }`}
+                    >
+                      <Volume1 size={13} strokeWidth={1.75} />
+                      <span>Flüstern</span>
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={handleToggleQuickDictation}
                       className="onda-btn onda-btn-primary onda-btn-sm h-8 rounded-[6px]"
                     >
@@ -910,7 +1163,11 @@ export function HubApp({
                     className="text-[13.5px] max-w-[44ch] mx-auto leading-relaxed m-0"
                     style={{ color: "var(--ink-secondary)" }}
                   >
-                    Drücke überall <span className="onda-kbd mx-1">{config.hotkey}</span> und sprich frei. Onda transkribiert und fügt den Text direkt an der Cursor-Position ein.
+                    Drücke überall{" "}
+                    <span className="onda-kbd mx-1">
+                      {formatHotkeyLabel(config.hotkey, hardware.os) || config.hotkey}
+                    </span>{" "}
+                    und sprich frei. Onda transkribiert und fügt den Text direkt an der Cursor-Position ein.
                   </p>
                 </div>
               ) : (
@@ -922,6 +1179,12 @@ export function HubApp({
                       entry.rawText.trim() !== entry.cleanedText.trim();
                     const providerTag = entry.cleanupProviderLabel ?? entry.sttProviderLabel;
                     const entryUndoError = undoError?.id === entry.id ? undoError.msg : null;
+                    const isCommand = Boolean(entry.isCommandMode);
+                    const activeAppLabel = formatActiveAppName(entry.activeApp);
+                    const appliedTone: AppTone = entry.appliedTone ?? "default";
+                    const appliedToneLabel =
+                      appliedTone !== "default" ? APP_TONE_LABELS[appliedTone] : null;
+                    const entryWpm = entry.wpm ?? 0;
 
                     return (
                       <article
@@ -939,12 +1202,44 @@ export function HubApp({
                             onClick={() => setSelectedEntryId(entry.id)}
                             className="flex flex-wrap items-center gap-1.5 text-[12px] text-left bg-transparent border-0 p-0 cursor-pointer text-[var(--ink-tertiary)] hover:text-[var(--ink-secondary)] transition-colors"
                           >
+                            {isCommand && (
+                              <span
+                                className="onda-tag onda-tag-accent rounded-[4px] inline-flex items-center gap-1 px-1.5 py-[1px] text-[11px] font-medium"
+                                style={{ fontFamily: "var(--font-sans)", letterSpacing: "0.005em" }}
+                              >
+                                <Command size={10.5} strokeWidth={1.75} />
+                                <span>Befehl</span>
+                              </span>
+                            )}
+                            {activeAppLabel && (
+                              <span
+                                className="onda-tag rounded-[4px] inline-flex items-center gap-1 px-1.5 py-[1px] text-[11px] font-medium"
+                                style={{ fontFamily: "var(--font-sans)", letterSpacing: "0.005em" }}
+                              >
+                                {appliedTone === "technical" ? (
+                                  <Terminal size={10.5} strokeWidth={1.75} />
+                                ) : (
+                                  <AppWindow size={10.5} strokeWidth={1.75} />
+                                )}
+                                <span>
+                                  {appliedToneLabel
+                                    ? `${activeAppLabel} · ${appliedToneLabel}`
+                                    : activeAppLabel}
+                                </span>
+                              </span>
+                            )}
                             <span className="font-mono-num">
                               {formatRelativeTime(entry.createdAt)}
                             </span>
                             <span aria-hidden="true">·</span>
                             <span className="font-mono-num">{entry.totalMs} ms</span>
-                            {entry.usedAiCleanup && (
+                            {entryWpm > 0 && !isCommand && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono-num">{entryWpm} WPM</span>
+                              </>
+                            )}
+                            {entry.usedAiCleanup && (!isCommand || entry.revertedToRaw) && (
                               <>
                                 <span aria-hidden="true">·</span>
                                 <span
@@ -1020,7 +1315,13 @@ export function HubApp({
                                 style={{ color: "var(--ink-tertiary)" }}
                               >
                                 <span>
-                                  {entry.revertedToRaw ? "Bereinigte Version" : "Rohtranskript"}
+                                  {isCommand
+                                    ? entry.revertedToRaw
+                                      ? "Transformierter Text"
+                                      : "Sprachbefehl"
+                                    : entry.revertedToRaw
+                                      ? "Bereinigte Version"
+                                      : "Rohtranskript"}
                                 </span>
                                 <span aria-hidden="true">·</span>
                                 <span className="font-mono-num">
@@ -1032,7 +1333,11 @@ export function HubApp({
                                 onClick={() => handleUndoAi(entry.id)}
                                 disabled={undoingId === entry.id}
                                 className="onda-btn onda-btn-ghost onda-btn-sm"
-                                title="Zwischen KI-Bereinigung und Rohtranskript wechseln"
+                                title={
+                                  isCommand
+                                    ? "Zwischen Transformation und Sprachbefehl wechseln"
+                                    : "Zwischen KI-Bereinigung und Rohtranskript wechseln"
+                                }
                               >
                                 {undoingId === entry.id ? (
                                   <Loader2 size={12} strokeWidth={1.75} className="animate-spin" />
@@ -1042,7 +1347,13 @@ export function HubApp({
                                   <RotateCcw size={12} strokeWidth={1.75} />
                                 )}
                                 <span>
-                                  {entry.revertedToRaw ? "KI anwenden" : "Rohtext nutzen"}
+                                  {isCommand
+                                    ? entry.revertedToRaw
+                                      ? "Transformation zeigen"
+                                      : "Befehl zeigen"
+                                    : entry.revertedToRaw
+                                      ? "KI anwenden"
+                                      : "Rohtext nutzen"}
                                 </span>
                               </button>
                             </div>
@@ -1078,15 +1389,35 @@ export function HubApp({
                 <span>
                   {config.hotkeyMode === "smart" ? (
                     <>
-                      <span className="onda-kbd mr-1">{config.hotkey}</span> Halten & loslassen · 2× tippen für Hands-Free
+                      <span className="onda-kbd mr-1">
+                        {formatHotkeyLabel(config.hotkey, hardware.os) || config.hotkey}
+                      </span>{" "}
+                      Halten & loslassen · 2× tippen für Hands-Free
                     </>
                   ) : config.hotkeyMode === "pushToTalk" ? (
                     <>
-                      <span className="onda-kbd mr-1">{config.hotkey}</span> Gedrückt halten & zum Einfügen loslassen
+                      <span className="onda-kbd mr-1">
+                        {formatHotkeyLabel(config.hotkey, hardware.os) || config.hotkey}
+                      </span>{" "}
+                      Gedrückt halten & zum Einfügen loslassen
                     </>
                   ) : (
                     <>
-                      <span className="onda-kbd mr-1">{config.hotkey}</span> 1× starten · 1× stoppen
+                      <span className="onda-kbd mr-1">
+                        {formatHotkeyLabel(config.hotkey, hardware.os) || config.hotkey}
+                      </span>{" "}
+                      1× starten · 1× stoppen
+                    </>
+                  )}
+                  {commandModeEnabled && (
+                    <>
+                      <span className="mx-1.5" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="onda-kbd mr-1">
+                        {formatHotkeyLabel(commandHotkey, hardware.os) || commandHotkey}
+                      </span>{" "}
+                      Befehl
                     </>
                   )}
                 </span>
@@ -1289,6 +1620,139 @@ export function HubApp({
                   ))}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* TAB: STIL & APPS */}
+          {tab === "styles" && (
+            <div className="space-y-6">
+              <header className="pb-5 onda-hairline-b space-y-1.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-3">
+                  <h1 className="font-editorial text-[36px] leading-[1.08] tracking-[-0.02em] m-0">
+                    Stil & Apps
+                  </h1>
+                  <span
+                    className="text-[12px] font-mono-num"
+                    style={{ color: "var(--ink-tertiary)" }}
+                  >
+                    {appStyleRules.length} {appStyleRules.length === 1 ? "Regel" : "Regeln"}
+                  </span>
+                </div>
+                <p
+                  className="text-[13.5px] m-0 max-w-[62ch]"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  Onda erkennt das aktive Fenster und passt Tonfall und KI-Bereinigung automatisch an die Anwendung an.
+                </p>
+              </header>
+
+              <div>
+                <div className="onda-hairline-t">
+                  <SettingRow
+                    title="App-spezifischer Tonfall"
+                    description="Wechselt automatisch zwischen Locker, Professionell und Technisch je nach Ziel-App."
+                  >
+                    {({ labelId }) => (
+                      <Toggle
+                        ariaLabelledBy={labelId}
+                        checked={appAwareStyles}
+                        onChange={(v) => onConfigChange({ ...config, appAwareStyles: v })}
+                      />
+                    )}
+                  </SettingRow>
+                </div>
+                {!appAwareStyles && (
+                  <p className="text-[12px] mt-2 mb-0" style={{ color: "var(--ink-tertiary)" }}>
+                    Regeln sind pausiert — es gilt überall die Standard-Bereinigung.
+                  </p>
+                )}
+              </div>
+
+              <section
+                className={`space-y-2 transition-opacity duration-150 ${
+                  appAwareStyles ? "" : "opacity-55"
+                }`}
+              >
+                <h2 className="text-[16px] leading-[1.3] font-semibold tracking-[-0.01em] m-0 pb-2">
+                  Anwendungsregeln
+                </h2>
+
+                {appStyleRules.length === 0 ? (
+                  <div className="py-8 onda-hairline-t onda-hairline-b flex flex-wrap items-center justify-between gap-4">
+                    <p className="text-[13px] m-0 max-w-[52ch]" style={{ color: "var(--ink-secondary)" }}>
+                      Keine Anwendungsregeln aktiv. Lege unten eine Regel an oder stelle die Standardregeln wieder her.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleRestoreDefaultRules}
+                      className="onda-btn onda-btn-secondary onda-btn-sm shrink-0"
+                    >
+                      <RotateCcw size={12.5} strokeWidth={1.75} />
+                      <span>Standardregeln wiederherstellen</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="onda-hairline-t">
+                    {appStyleRules.map((rule) => (
+                      <StyleRuleRow
+                        key={rule.id}
+                        rule={rule}
+                        onCommit={handleUpdateStyleRule}
+                        onDelete={handleDeleteStyleRule}
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <form onSubmit={handleAddStyleRule} className="onda-well p-3.5 space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-[1fr_1.4fr_auto] gap-2.5 items-center">
+                  <input
+                    value={newRuleLabel}
+                    onChange={(e) => setNewRuleLabel(e.target.value)}
+                    aria-label="Regelname"
+                    placeholder="Regelname (z. B. Design & Figma)"
+                    className="onda-input"
+                  />
+                  <input
+                    value={newRulePattern}
+                    onChange={(e) => setNewRulePattern(e.target.value)}
+                    aria-label="App-Prozessnamen"
+                    placeholder="Prozesse, kommagetrennt (z. B. figma, linear)"
+                    className="onda-input font-mono-num text-[12.5px]"
+                  />
+                  <select
+                    value={newRuleTone}
+                    onChange={(e) => setNewRuleTone(e.target.value as AppTone)}
+                    aria-label="Tonfall"
+                    className="onda-input sm:w-[150px]"
+                  >
+                    {APP_TONE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5">
+                  <input
+                    value={newRuleInstruction}
+                    onChange={(e) => setNewRuleInstruction(e.target.value)}
+                    aria-label="Optionale KI-Anweisung"
+                    placeholder="Optionale KI-Anweisung (z. B. Stichpunkte statt Fließtext)…"
+                    className="onda-input flex-1"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!newRuleLabel.trim() || !normalizeAppPattern(newRulePattern)}
+                    className="onda-btn onda-btn-primary shrink-0"
+                  >
+                    <Plus size={14} strokeWidth={1.75} />
+                    <span>Regel hinzufügen</span>
+                  </button>
+                </div>
+              </form>
             </div>
           )}
 
@@ -1812,29 +2276,21 @@ export function HubApp({
                 <div className="onda-hairline-t">
                   <SettingRow
                     title="Globaler Diktier-Hotkey"
-                    description="Systemweite Tastenkombination für alle Apps."
+                    description="Systemweite Taste oder Kombination für alle Apps."
                     isLabelForControl
+                    alignTop
                   >
                     {({ labelId, controlId }) => (
-                      <div className="flex items-center gap-2">
-                        <span className="onda-kbd" aria-hidden="true">
-                          {config.hotkey}
-                        </span>
-                        <select
-                          id={controlId}
-                          aria-labelledby={labelId}
-                          value={config.hotkey}
-                          onChange={(e) => onConfigChange({ ...config, hotkey: e.target.value })}
-                          className="onda-input"
-                          style={{ width: "190px" }}
-                        >
-                          <option value="Alt+Space">Alt + Space</option>
-                          <option value="Ctrl+Shift+Space">Ctrl + Shift + Space</option>
-                          <option value="Alt+Shift+D">Alt + Shift + D</option>
-                          <option value="F9">F9</option>
-                          <option value="F8">F8</option>
-                        </select>
-                      </div>
+                      <HotkeyRecorder
+                        id={controlId}
+                        ariaLabelledBy={labelId}
+                        value={config.hotkey}
+                        onChange={(hotkey) => onConfigChange({ ...config, hotkey })}
+                        presets={dictationHotkeyPresets}
+                        conflictHotkey={commandModeEnabled ? commandHotkey : undefined}
+                        conflictLabel="Befehlsmodus-Hotkey"
+                        platform={hardware.os}
+                      />
                     )}
                   </SettingRow>
 
@@ -1874,6 +2330,41 @@ export function HubApp({
                   </SettingRow>
 
                   <SettingRow
+                    title="Befehlsmodus (Command Mode)"
+                    description="Text markieren, Befehl sprechen (z. B. kürzer / Englisch) → ersetzt direkt."
+                  >
+                    {({ labelId }) => (
+                      <Toggle
+                        ariaLabelledBy={labelId}
+                        checked={commandModeEnabled}
+                        onChange={(v) => onConfigChange({ ...config, commandModeEnabled: v })}
+                      />
+                    )}
+                  </SettingRow>
+
+                  <SettingRow
+                    title="Befehlsmodus-Hotkey"
+                    description="Startet den Sprachbefehl für die aktuelle Textauswahl."
+                    disabled={!commandModeEnabled}
+                    isLabelForControl
+                    alignTop
+                  >
+                    {({ labelId, controlId }) => (
+                      <HotkeyRecorder
+                        id={controlId}
+                        ariaLabelledBy={labelId}
+                        value={commandHotkey}
+                        onChange={(next) => onConfigChange({ ...config, commandHotkey: next })}
+                        presets={COMMAND_HOTKEY_PRESETS}
+                        conflictHotkey={config.hotkey}
+                        conflictLabel="Diktier-Hotkey"
+                        disabled={!commandModeEnabled}
+                        platform={hardware.os}
+                      />
+                    )}
+                  </SettingRow>
+
+                  <SettingRow
                     title="Mikrofon"
                     description="Bevorzugtes Eingabegerät für Aufnahmen."
                     isLabelForControl
@@ -1899,6 +2390,19 @@ export function HubApp({
                           </option>
                         ))}
                       </select>
+                    )}
+                  </SettingRow>
+
+                  <SettingRow
+                    title="Flüstermodus (Auto-Gain)"
+                    description="Erhöht die Mikrofonverstärkung automatisch für leises Sprechen und Flüstern."
+                  >
+                    {({ labelId }) => (
+                      <Toggle
+                        ariaLabelledBy={labelId}
+                        checked={whisperMode}
+                        onChange={(v) => onConfigChange({ ...config, whisperMode: v })}
+                      />
                     )}
                   </SettingRow>
 
@@ -2302,6 +2806,7 @@ function SettingRow({
   hint,
   disabled,
   isLabelForControl,
+  alignTop,
   children,
 }: {
   title: string;
@@ -2309,6 +2814,7 @@ function SettingRow({
   hint?: React.ReactNode;
   disabled?: boolean;
   isLabelForControl?: boolean;
+  alignTop?: boolean;
   children: React.ReactNode | ((ids: SettingRowIds) => React.ReactNode);
 }) {
   const labelId = useId();
@@ -2316,9 +2822,9 @@ function SettingRow({
 
   return (
     <div
-      className={`py-3.5 onda-hairline-b flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 ${
-        disabled ? "opacity-50" : ""
-      }`}
+      className={`py-3.5 onda-hairline-b flex flex-wrap sm:flex-nowrap justify-between gap-4 ${
+        alignTop ? "items-start" : "items-center"
+      } ${disabled ? "opacity-50" : ""}`}
     >
       <div className="min-w-0">
         {isLabelForControl ? (
@@ -2339,9 +2845,199 @@ function SettingRow({
         </div>
         {hint}
       </div>
-      <div className="shrink-0">
+      <div className={alignTop ? "min-w-0 sm:max-w-[420px]" : "shrink-0"}>
         {typeof children === "function" ? children({ labelId, controlId }) : children}
       </div>
+    </div>
+  );
+}
+
+function StyleRuleRow({
+  rule,
+  onCommit,
+  onDelete,
+}: {
+  rule: AppStyleRule;
+  onCommit: (updated: AppStyleRule) => Promise<void>;
+  onDelete: (id: string) => Promise<void>;
+}) {
+  const [editingIdentity, setEditingIdentity] = useState(false);
+  const [labelDraft, setLabelDraft] = useState(rule.label);
+  const [patternDraft, setPatternDraft] = useState(rule.appPattern);
+  const [instructionDraft, setInstructionDraft] = useState(rule.customInstruction);
+
+  useEffect(() => {
+    setLabelDraft(rule.label);
+    setPatternDraft(rule.appPattern);
+    setInstructionDraft(rule.customInstruction);
+  }, [rule.label, rule.appPattern, rule.customInstruction]);
+
+  const commitIdentity = () => {
+    const nextLabel = labelDraft.trim() || rule.label;
+    const nextPattern = normalizeAppPattern(patternDraft) || rule.appPattern;
+    setLabelDraft(nextLabel);
+    setPatternDraft(nextPattern);
+    setEditingIdentity(false);
+    if (nextLabel !== rule.label || nextPattern !== rule.appPattern) {
+      void onCommit({ ...rule, label: nextLabel, appPattern: nextPattern });
+    }
+  };
+
+  const cancelIdentity = () => {
+    setLabelDraft(rule.label);
+    setPatternDraft(rule.appPattern);
+    setEditingIdentity(false);
+  };
+
+  const commitInstruction = () => {
+    const nextInstruction = instructionDraft.trim();
+    if (nextInstruction !== rule.customInstruction) {
+      void onCommit({ ...rule, customInstruction: nextInstruction });
+    }
+  };
+
+  return (
+    <div className="group py-4 onda-hairline-b space-y-2.5">
+      <div className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 space-y-1">
+          {editingIdentity ? (
+            <div className="space-y-1.5 max-w-[360px]">
+              <input
+                value={labelDraft}
+                onChange={(e) => setLabelDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitIdentity();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    cancelIdentity();
+                  }
+                }}
+                aria-label="Regelname bearbeiten"
+                className="onda-input text-[12.5px]"
+                style={{ height: "32px" }}
+                autoFocus
+              />
+              <input
+                value={patternDraft}
+                onChange={(e) => setPatternDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitIdentity();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    cancelIdentity();
+                  }
+                }}
+                aria-label="Prozessnamen bearbeiten"
+                placeholder="code, cursor, zed"
+                className="onda-input font-mono-num text-[12px]"
+                style={{ height: "32px" }}
+              />
+              <div className="flex items-center gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={commitIdentity}
+                  className="onda-btn onda-btn-secondary onda-btn-sm"
+                  style={{ height: "26px", padding: "0 10px" }}
+                >
+                  Speichern
+                </button>
+                <button
+                  type="button"
+                  onClick={cancelIdentity}
+                  className="onda-btn onda-btn-ghost onda-btn-sm"
+                  style={{ height: "26px", padding: "0 10px" }}
+                >
+                  Abbrechen
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[14px] font-medium truncate">{rule.label}</span>
+                <button
+                  type="button"
+                  onClick={() => setEditingIdentity(true)}
+                  aria-label={`${rule.label} bearbeiten`}
+                  title="Name und Prozesse bearbeiten"
+                  className="onda-icon-btn w-6 h-6 rounded-[6px] opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 shrink-0"
+                >
+                  <Pencil size={12.5} strokeWidth={1.75} />
+                </button>
+              </div>
+              <div
+                className="font-mono-num text-[11.5px] leading-[1.45] break-words"
+                style={{ color: "var(--ink-tertiary)" }}
+              >
+                {formatAppPatternDisplay(rule.appPattern)}
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <div
+            className="onda-segmented h-8 inline-flex items-center p-[2px] rounded-[6px] bg-[var(--bg-well)] border border-[var(--border-hairline)]"
+            role="group"
+            aria-label={`Tonfall für ${rule.label}`}
+          >
+            {APP_TONE_OPTIONS.map((opt) => {
+              const active = rule.tone === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  aria-pressed={active}
+                  data-active={active ? "true" : "false"}
+                  title={opt.hint}
+                  onClick={() => {
+                    if (rule.tone !== opt.value) {
+                      void onCommit({ ...rule, tone: opt.value });
+                    }
+                  }}
+                  className={`onda-segmented-btn px-2.5 h-[26px] rounded-[4px] text-[12px] font-medium border-0 cursor-pointer transition-[background-color,color,transform] duration-150 active:scale-[0.98] ${
+                    active
+                      ? "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
+                      : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-secondary)]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void onDelete(rule.id)}
+            className="onda-row-delete w-7 h-7 p-0 rounded-[6px] shrink-0 flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ink-tertiary)] hover:text-[var(--signal-live)] hover:bg-[var(--signal-live-soft)] transition-[background-color,color,opacity,transform] duration-150 active:scale-[0.98]"
+            aria-label={`${rule.label} löschen`}
+            title="Regel löschen"
+          >
+            <Trash2 size={13} strokeWidth={1.75} />
+          </button>
+        </div>
+      </div>
+
+      <input
+        value={instructionDraft}
+        onChange={(e) => setInstructionDraft(e.target.value)}
+        onBlur={commitInstruction}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.currentTarget.blur();
+          }
+        }}
+        aria-label={`Eigene Stil-Anweisung für ${rule.label}`}
+        placeholder="Optionale KI-Anweisung (z. B. Immer duzen, kurze Sätze, Fachbegriffe behalten)…"
+        className="onda-input text-[12.5px]"
+        style={{ height: "32px" }}
+      />
     </div>
   );
 }

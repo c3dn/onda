@@ -21,6 +21,7 @@ impl RecordedAudio {
         &self,
         offset_samples: usize,
         min_duration_ms: u64,
+        whisper_mode: bool,
     ) -> Result<Option<(Vec<u8>, u64)>, String> {
         if offset_samples >= self.raw_samples.len() || self.sample_rate == 0 {
             return Ok(None);
@@ -31,7 +32,7 @@ impl RecordedAudio {
             return Ok(None);
         }
         let resampled = resample_to_16khz(slice, self.sample_rate);
-        let wav = encode_wav_16k(&resampled)?;
+        let wav = encode_wav_16k(&resampled, whisper_mode)?;
         Ok(Some((wav, tail_ms)))
     }
 }
@@ -48,6 +49,7 @@ enum AudioCmd {
         reply: oneshot::Sender<Result<(), String>>,
     },
     StopRecording {
+        whisper_mode: bool,
         reply: oneshot::Sender<Result<RecordedAudio, String>>,
     },
     CancelRecording,
@@ -81,7 +83,11 @@ impl AudioManager {
     /// boundary so words are never cut mid-syllable.
     /// Returns `Some((wav_bytes, new_offset_samples))`. If the chunk is pure silence, `wav_bytes` is empty
     /// so the caller can advance `offset_samples` without calling STT.
-    pub fn snapshot_wav_since(&self, offset_samples: usize) -> Option<(Vec<u8>, usize)> {
+    pub fn snapshot_wav_since(
+        &self,
+        offset_samples: usize,
+        whisper_mode: bool,
+    ) -> Option<(Vec<u8>, usize)> {
         let (samples_arc, sample_rate) = {
             let guard = self.active_capture.lock().ok()?;
             let handle = guard.as_ref()?;
@@ -157,7 +163,7 @@ impl AudioManager {
         }
 
         let resampled = resample_to_16khz(&chunk, sample_rate);
-        let wav = encode_wav_16k(&resampled).ok()?;
+        let wav = encode_wav_16k(&resampled, whisper_mode).ok()?;
         Some((wav, split_end))
     }
 
@@ -195,10 +201,13 @@ impl AudioManager {
             .map_err(|_| "Audio worker dropped reply".to_string())?
     }
 
-    pub async fn stop_recording(&self) -> Result<RecordedAudio, String> {
+    pub async fn stop_recording(&self, whisper_mode: bool) -> Result<RecordedAudio, String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(AudioCmd::StopRecording { reply: reply_tx })
+            .send(AudioCmd::StopRecording {
+                whisper_mode,
+                reply: reply_tx,
+            })
             .map_err(|_| "Audio worker disconnected".to_string())?;
         reply_rx
             .await
@@ -277,7 +286,10 @@ fn audio_worker(
                     }
                 }
             }
-            AudioCmd::StopRecording { reply } => {
+            AudioCmd::StopRecording {
+                whisper_mode,
+                reply,
+            } => {
                 *active_capture.lock().unwrap() = None;
                 if let Some(cap) = recording.take() {
                     drop(cap._stream);
@@ -287,7 +299,7 @@ fn audio_worker(
                         let _ = reply.send(Err("Keine Audiodaten aufgenommen".to_string()));
                     } else {
                         let resampled = resample_to_16khz(&raw_samples, cap.sample_rate);
-                        match encode_wav_16k(&resampled) {
+                        match encode_wav_16k(&resampled, whisper_mode) {
                             Ok(wav_bytes) => {
                                 let _ = reply.send(Ok(RecordedAudio {
                                     wav_bytes,
@@ -554,7 +566,45 @@ fn is_effectively_silent(slice: &[f32]) -> bool {
     max_abs < 0.008 && rms < 0.0015
 }
 
-fn encode_wav_16k(samples: &[f32]) -> Result<Vec<u8>, String> {
+fn soft_knee_tanh(x: f32) -> f32 {
+    const THRESHOLD: f32 = 0.70;
+    let ax = x.abs();
+    if ax <= THRESHOLD {
+        x
+    } else {
+        let excess = (ax - THRESHOLD) / (1.0 - THRESHOLD);
+        let limited = THRESHOLD + (1.0 - THRESHOLD) * excess.tanh();
+        x.signum() * limited
+    }
+}
+
+/// Applies quiet-voice auto-gain normalization for Whisper Mode.
+/// When the slice RMS is in the quiet speech band `[0.002, 0.09]`, gently boosts
+/// toward target RMS `0.14` (capped at `8.0x`) with smooth soft-knee `tanh` limiting.
+pub fn apply_whisper_gain(samples: &[f32]) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let rms = window_rms(samples);
+    if !(0.002..=0.09).contains(&rms) {
+        return samples.to_vec();
+    }
+    let gain = (0.14 / rms).min(8.0);
+    samples
+        .iter()
+        .map(|&s| soft_knee_tanh(s * gain))
+        .collect()
+}
+
+fn encode_wav_16k(samples: &[f32], whisper_mode: bool) -> Result<Vec<u8>, String> {
+    let processed;
+    let slice = if whisper_mode {
+        processed = apply_whisper_gain(samples);
+        processed.as_slice()
+    } else {
+        samples
+    };
+
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate: 16_000,
@@ -565,7 +615,7 @@ fn encode_wav_16k(samples: &[f32]) -> Result<Vec<u8>, String> {
     {
         let mut writer =
             hound::WavWriter::new(&mut cursor, spec).map_err(|e| e.to_string())?;
-        for &s in samples {
+        for &s in slice {
             let clamped = s.clamp(-1.0, 1.0);
             writer
                 .write_sample((clamped * i16::MAX as f32) as i16)
@@ -574,4 +624,52 @@ fn encode_wav_16k(samples: &[f32]) -> Result<Vec<u8>, String> {
         writer.finalize().map_err(|e| e.to_string())?;
     }
     Ok(cursor.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whisper_gain_boosts_quiet_speech_toward_target_rms() {
+        // Sine wave with amplitude 0.04 => RMS ~ 0.02828 (inside [0.002, 0.09])
+        let quiet: Vec<f32> = (0..1600)
+            .map(|i| 0.04 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16000.0).sin())
+            .collect();
+        let before_rms = window_rms(&quiet);
+        assert!(before_rms > 0.02 && before_rms < 0.035);
+
+        let boosted = apply_whisper_gain(&quiet);
+        let after_rms = window_rms(&boosted);
+        assert!(
+            (after_rms - 0.14).abs() < 0.01,
+            "expected boosted RMS near 0.14, got {}",
+            after_rms
+        );
+    }
+
+    #[test]
+    fn whisper_gain_caps_at_8x_and_soft_limits_peaks() {
+        // Very quiet speech: RMS ~ 0.005 => uncapped gain would be 28x, capped to 8x => RMS ~ 0.04
+        let mut very_quiet: Vec<f32> = (0..1600)
+            .map(|i| 0.007 * (2.0 * std::f32::consts::PI * 200.0 * i as f32 / 16000.0).sin())
+            .collect();
+        // Inject a sudden transient spike that would clip past 1.0 at 8x gain
+        very_quiet[100] = 0.25;
+
+        let boosted = apply_whisper_gain(&very_quiet);
+        assert!(boosted[100] < 1.0 && boosted[100] > 0.85);
+        for &s in &boosted {
+            assert!(s.abs() < 1.0, "soft limiter must keep samples strictly below 1.0");
+        }
+    }
+
+    #[test]
+    fn whisper_gain_leaves_silence_and_normal_speech_untouched() {
+        let silence = vec![0.0005f32; 800];
+        assert_eq!(apply_whisper_gain(&silence), silence);
+
+        let loud = vec![0.20f32; 800];
+        assert_eq!(apply_whisper_gain(&loud), loud);
+    }
 }

@@ -1,7 +1,9 @@
 mod audio;
 mod commands;
+mod context;
 mod engine;
 mod hardware;
+mod hotkey;
 mod models;
 mod paste;
 mod pipeline;
@@ -12,16 +14,17 @@ mod updater;
 
 use audio::AudioManager;
 use commands::{
-    add_dictionary_term, add_snippet, begin_dictation_flow, begin_dictation_flow_with_cue,
+    add_dictionary_term, add_snippet, begin_dictation_flow, begin_session_flow_with_cue,
     cancel_dictation, cancel_dictation_silent, check_for_updates, clear_history, copy_text,
     delete_dictionary_term, delete_history_entry, delete_snippet, download_model_by_id,
     finish_dictation_flow, get_config, get_dictionary, get_engine_status, get_hardware_info,
     get_history, get_snippets, install_online_update, list_available_models, list_microphones,
-    register_active_hotkey, remove_model_by_id, restart_engines, run_all_in_one_setup,
-    set_sandbox_mode, start_dictation, start_mic_test, stop_dictation, stop_mic_test,
-    test_provider_connection, toggle_undo_ai_edit, update_config, AppState,
+    pause_hotkeys, remove_model_by_id, restart_engines, run_all_in_one_setup, set_sandbox_mode,
+    start_dictation, start_mic_test, stop_dictation, stop_mic_test, test_provider_connection,
+    toggle_undo_ai_edit, update_config, AppState,
 };
 use engine::EngineManager;
+use hotkey::{HotkeyEdge, HotkeyKind, HotkeyManager};
 use sound::SoundCue;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,11 +33,171 @@ use store::AppStore;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, Manager, WindowEvent,
+    AppHandle, Emitter, Manager, WindowEvent,
 };
 use tauri_plugin_autostart::MacosLauncher;
+#[cfg(not(target_os = "windows"))]
 use tauri_plugin_global_shortcut::ShortcutState;
 use types::HotkeyMode;
+
+fn handle_hotkey_event(
+    app_handle: AppHandle,
+    state: Arc<AppState>,
+    kind: HotkeyKind,
+    edge: HotkeyEdge,
+) {
+    if state.hotkeys_paused.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let cfg = state.store.get_config();
+    let is_command = kind == HotkeyKind::Command;
+
+    if is_command && (!cfg.command_mode_enabled || state.sandbox_mode.load(Ordering::SeqCst)) {
+        return;
+    }
+
+    if edge == HotkeyEdge::Cancelled {
+        *state.press_started_at.lock().unwrap() = None;
+        *state.last_tap_released_at.lock().unwrap() = None;
+        cancel_dictation_silent(&app_handle, &state);
+        return;
+    }
+
+    let listen_label = if is_command { "Befehl…" } else { "Hört zu…" };
+    let hands_free_label = if is_command {
+        "Befehl · Hands-Free"
+    } else {
+        "Hands-Free"
+    };
+
+    match (cfg.hotkey_mode, edge) {
+        (HotkeyMode::Smart, HotkeyEdge::Pressed) => {
+            // Ignore OS key-repeat while key is already held down
+            {
+                let mut pressed = state.press_started_at.lock().unwrap();
+                if pressed.is_some() {
+                    return;
+                }
+                *pressed = Some(Instant::now());
+            }
+
+            // If Hands-Free is currently locked, a single tap stops & pastes!
+            if state.hands_free_locked.swap(false, Ordering::SeqCst) {
+                *state.last_tap_released_at.lock().unwrap() = None;
+                tauri::async_runtime::spawn(async move {
+                    let _ = finish_dictation_flow(app_handle, state).await;
+                });
+                return;
+            }
+
+            // Check if this is the 2nd tap of a quick double-tap (< 420ms)
+            let is_double_tap = {
+                let mut last_up = state.last_tap_released_at.lock().unwrap();
+                let matched = last_up
+                    .map(|t| t.elapsed() <= Duration::from_millis(420))
+                    .unwrap_or(false);
+                *last_up = None;
+                matched
+            };
+
+            if is_double_tap {
+                state.hands_free_locked.store(true, Ordering::SeqCst);
+                tauri::async_runtime::spawn(async move {
+                    let _ = begin_session_flow_with_cue(
+                        app_handle,
+                        state,
+                        hands_free_label,
+                        Some(SoundCue::HandsFreeLock),
+                        is_command,
+                    )
+                    .await;
+                });
+            } else {
+                tauri::async_runtime::spawn(async move {
+                    let _ = begin_session_flow_with_cue(
+                        app_handle,
+                        state,
+                        listen_label,
+                        Some(SoundCue::Start),
+                        is_command,
+                    )
+                    .await;
+                });
+            }
+        }
+        (HotkeyMode::Smart, HotkeyEdge::Released) => {
+            let held_for = state
+                .press_started_at
+                .lock()
+                .unwrap()
+                .take()
+                .map(|t| t.elapsed());
+
+            // Stay recording when Hands-Free Lock is engaged
+            if state.hands_free_locked.load(Ordering::SeqCst) {
+                return;
+            }
+
+            // Quick tap (< 260ms) arms the double-tap window without transcribing noise
+            if held_for
+                .map(|d| d < Duration::from_millis(260))
+                .unwrap_or(false)
+            {
+                *state.last_tap_released_at.lock().unwrap() = Some(Instant::now());
+                cancel_dictation_silent(&app_handle, &state);
+            } else {
+                *state.last_tap_released_at.lock().unwrap() = None;
+                tauri::async_runtime::spawn(async move {
+                    let _ = finish_dictation_flow(app_handle, state).await;
+                });
+            }
+        }
+        (HotkeyMode::PushToTalk, HotkeyEdge::Pressed) => {
+            {
+                let mut pressed = state.press_started_at.lock().unwrap();
+                if pressed.is_some() {
+                    return;
+                }
+                *pressed = Some(Instant::now());
+            }
+            tauri::async_runtime::spawn(async move {
+                let _ = begin_session_flow_with_cue(
+                    app_handle,
+                    state,
+                    listen_label,
+                    Some(SoundCue::Start),
+                    is_command,
+                )
+                .await;
+            });
+        }
+        (HotkeyMode::PushToTalk, HotkeyEdge::Released) => {
+            *state.press_started_at.lock().unwrap() = None;
+            tauri::async_runtime::spawn(async move {
+                let _ = finish_dictation_flow(app_handle, state).await;
+            });
+        }
+        (HotkeyMode::Toggle, HotkeyEdge::Pressed) => {
+            let recording = state.is_recording.load(Ordering::SeqCst);
+            tauri::async_runtime::spawn(async move {
+                if recording {
+                    let _ = finish_dictation_flow(app_handle, state).await;
+                } else {
+                    let _ = begin_session_flow_with_cue(
+                        app_handle,
+                        state,
+                        listen_label,
+                        Some(SoundCue::Start),
+                        is_command,
+                    )
+                    .await;
+                }
+            });
+        }
+        _ => {}
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -46,114 +209,22 @@ pub fn run() {
         ))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    let state = app.state::<Arc<AppState>>().inner().clone();
-                    let cfg = state.store.get_config();
-                    let app_handle = app.clone();
-
-                    match (cfg.hotkey_mode, event.state()) {
-                        (HotkeyMode::Smart, ShortcutState::Pressed) => {
-                            // Ignore OS key-repeat while key is already held down
-                            {
-                                let mut pressed = state.press_started_at.lock().unwrap();
-                                if pressed.is_some() {
-                                    return;
-                                }
-                                *pressed = Some(Instant::now());
-                            }
-
-                            // If Hands-Free is currently locked, a single tap stops & pastes!
-                            if state.hands_free_locked.swap(false, Ordering::SeqCst) {
-                                *state.last_tap_released_at.lock().unwrap() = None;
-                                tauri::async_runtime::spawn(async move {
-                                    let _ = finish_dictation_flow(app_handle, state).await;
-                                });
-                                return;
-                            }
-
-                            // Check if this is the 2nd tap of a quick double-tap (< 420ms)
-                            let is_double_tap = {
-                                let mut last_up = state.last_tap_released_at.lock().unwrap();
-                                let matched = last_up
-                                    .map(|t| t.elapsed() <= Duration::from_millis(420))
-                                    .unwrap_or(false);
-                                *last_up = None;
-                                matched
-                            };
-
-                            if is_double_tap {
-                                state.hands_free_locked.store(true, Ordering::SeqCst);
-                                tauri::async_runtime::spawn(async move {
-                                    let _ = begin_dictation_flow_with_cue(
-                                        app_handle,
-                                        state,
-                                        "Hands-Free",
-                                        Some(SoundCue::HandsFreeLock),
-                                    )
-                                    .await;
-                                });
-                            } else {
-                                tauri::async_runtime::spawn(async move {
-                                    let _ = begin_dictation_flow(app_handle, state).await;
-                                });
-                            }
-                        }
-                        (HotkeyMode::Smart, ShortcutState::Released) => {
-                            let held_for = state
-                                .press_started_at
-                                .lock()
-                                .unwrap()
-                                .take()
-                                .map(|t| t.elapsed());
-
-                            // Stay recording when Hands-Free Lock is engaged
-                            if state.hands_free_locked.load(Ordering::SeqCst) {
-                                return;
-                            }
-
-                            // Quick tap (< 260ms) arms the double-tap window without transcribing noise
-                            if held_for
-                                .map(|d| d < Duration::from_millis(260))
-                                .unwrap_or(false)
-                            {
-                                *state.last_tap_released_at.lock().unwrap() = Some(Instant::now());
-                                cancel_dictation_silent(&app_handle, &state);
-                            } else {
-                                *state.last_tap_released_at.lock().unwrap() = None;
-                                tauri::async_runtime::spawn(async move {
-                                    let _ = finish_dictation_flow(app_handle, state).await;
-                                });
-                            }
-                        }
-                        (HotkeyMode::PushToTalk, ShortcutState::Pressed) => {
-                            {
-                                let mut pressed = state.press_started_at.lock().unwrap();
-                                if pressed.is_some() {
-                                    return;
-                                }
-                                *pressed = Some(Instant::now());
-                            }
-                            tauri::async_runtime::spawn(async move {
-                                let _ = begin_dictation_flow(app_handle, state).await;
-                            });
-                        }
-                        (HotkeyMode::PushToTalk, ShortcutState::Released) => {
-                            *state.press_started_at.lock().unwrap() = None;
-                            tauri::async_runtime::spawn(async move {
-                                let _ = finish_dictation_flow(app_handle, state).await;
-                            });
-                        }
-                        (HotkeyMode::Toggle, ShortcutState::Pressed) => {
-                            let recording = state.is_recording.load(Ordering::SeqCst);
-                            tauri::async_runtime::spawn(async move {
-                                if recording {
-                                    let _ = finish_dictation_flow(app_handle, state).await;
-                                } else {
-                                    let _ = begin_dictation_flow(app_handle, state).await;
-                                }
-                            });
-                        }
-                        _ => {}
+                .with_handler(|app, shortcut, event| {
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let state = app.state::<Arc<AppState>>().inner().clone();
+                        let Some(kind) = state.hotkey_manager.resolve_shortcut(shortcut) else {
+                            return;
+                        };
+                        let edge = match event.state() {
+                            ShortcutState::Pressed => HotkeyEdge::Pressed,
+                            ShortcutState::Released => HotkeyEdge::Released,
+                        };
+                        handle_hotkey_event(app.clone(), state, kind, edge);
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let _ = (app, shortcut, event);
                     }
                 })
                 .build(),
@@ -167,15 +238,21 @@ pub fn run() {
             let store = Arc::new(AppStore::load(data_dir.clone()));
             let audio = Arc::new(AudioManager::new());
             let engine = Arc::new(EngineManager::new(data_dir));
+            let hotkeys_paused = Arc::new(AtomicBool::new(false));
+            let hotkey_manager = Arc::new(HotkeyManager::new(hotkeys_paused.clone()));
 
             let state = Arc::new(AppState {
                 store: store.clone(),
                 audio,
                 engine: engine.clone(),
+                hotkey_manager: hotkey_manager.clone(),
+                hotkeys_paused,
                 is_recording: Arc::new(AtomicBool::new(false)),
                 is_processing: Arc::new(AtomicBool::new(false)),
                 sandbox_mode: Arc::new(AtomicBool::new(false)),
                 hands_free_locked: Arc::new(AtomicBool::new(false)),
+                active_command_mode: Arc::new(AtomicBool::new(false)),
+                active_app_at_start: Mutex::new(None),
                 press_started_at: Mutex::new(None),
                 last_tap_released_at: Mutex::new(None),
                 streaming: Mutex::new(None),
@@ -183,9 +260,16 @@ pub fn run() {
 
             app.manage(state.clone());
 
-            // Register saved global hotkey
+            // Register saved global hotkeys and start native listener (Windows)
             let cfg = store.get_config();
-            let _ = register_active_hotkey(app.handle(), &cfg.hotkey);
+            let _ = hotkey_manager.update_bindings(app.handle(), &cfg);
+            {
+                let app_for_hk = app.handle().clone();
+                let state_for_hk = state.clone();
+                hotkey_manager.start_listener(move |kind, edge| {
+                    handle_hotkey_event(app_for_hk.clone(), state_for_hk.clone(), kind, edge);
+                });
+            }
 
             // Auto-warm local engines in background if onboarding was already completed
             if cfg.onboarding_completed {
@@ -324,6 +408,7 @@ pub fn run() {
             stop_dictation,
             cancel_dictation,
             set_sandbox_mode,
+            pause_hotkeys,
             get_history,
             toggle_undo_ai_edit,
             delete_history_entry,
