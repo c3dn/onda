@@ -239,6 +239,7 @@ impl EngineManager {
                         self.stop_whisper();
                         self.spawn_whisper(&bin, &m_path, config)?;
                         wait_for_health(WHISPER_PORT, Duration::from_secs(20)).await?;
+                        warmup_whisper(app).await;
                         *self.active_whisper_model.lock().unwrap() =
                             Some(config.selected_stt_model.clone());
                     }
@@ -263,6 +264,7 @@ impl EngineManager {
                         self.stop_llama();
                         self.spawn_llama(&bin, &m_path, config)?;
                         wait_for_health(LLAMA_PORT, Duration::from_secs(30)).await?;
+                        warmup_llama().await;
                         *self.active_llama_model.lock().unwrap() =
                             Some(config.selected_llm_model.clone());
                     }
@@ -840,4 +842,72 @@ fn emit_done(app: &AppHandle, id: &str, label: &str) {
             error: None,
         },
     );
+}
+
+/// Runs a tiny 0.4s silent inference immediately after starting `whisper-server`
+/// so one-time GPU shader/PTX JIT compilation (e.g. NVIDIA Blackwell sm_120 or Apple Metal)
+/// finishes during setup instead of slowing down the user's very first dictation.
+async fn warmup_whisper(app: &AppHandle) {
+    emit_extracting(app, "engine-warmup", "GPU-Shader werden aufgewärmt…");
+
+    let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    if let Ok(mut writer) = hound::WavWriter::new(&mut cursor, spec) {
+        for _ in 0..6400 {
+            let _ = writer.write_sample(0i16);
+        }
+        let _ = writer.finalize();
+    }
+    let wav_bytes = cursor.into_inner();
+    if wav_bytes.is_empty() {
+        return;
+    }
+
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+    {
+        if let Ok(part) = reqwest::multipart::Part::bytes(wav_bytes)
+            .file_name("warmup.wav")
+            .mime_str("audio/wav")
+        {
+            let form = reqwest::multipart::Form::new()
+                .part("file", part)
+                .text("response_format", "json")
+                .text("temperature", "0.0")
+                .text("language", "en");
+
+            let _ = client
+                .post(format!("http://127.0.0.1:{}/inference", WHISPER_PORT))
+                .multipart(form)
+                .send()
+                .await;
+        }
+    }
+
+    emit_done(app, "engine-warmup", "GPU aufgewärmt & bereit");
+}
+
+async fn warmup_llama() {
+    let payload = serde_json::json!({
+        "model": "local-cleanup",
+        "temperature": 0.0,
+        "max_tokens": 1,
+        "messages": [{ "role": "user", "content": "ok" }]
+    });
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+    {
+        let _ = client
+            .post(format!("http://127.0.0.1:{}/v1/chat/completions", LLAMA_PORT))
+            .json(&payload)
+            .send()
+            .await;
+    }
 }
