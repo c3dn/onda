@@ -46,6 +46,8 @@ jobs:
       - name: Bundle native Metal engines (macOS Apple Silicon)
         if: matrix.platform == 'macos-latest'
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p src-tauri/resources/binaries/whisper src-tauri/resources/binaries/llama
@@ -62,8 +64,11 @@ jobs:
           find /tmp/whisper.cpp/build -name "*.dylib" -exec cp {} src-tauri/resources/binaries/whisper/ \;
           chmod +x src-tauri/resources/binaries/whisper/whisper-server
 
-          # Fetch prebuilt llama-server for macOS arm64 (Metal)
-          LLAMA_URL=$(curl -fsSL "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10" | \
+          # Fetch prebuilt llama-server for macOS arm64 (Metal) using GITHUB_TOKEN to avoid rate limits
+          LLAMA_URL=$(curl -fsSL \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "User-Agent: onda-release-ci" \
+            "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10" | \
             python3 -c "import sys,json; rels=json.load(sys.stdin); print(next(a['browser_download_url'] for r in rels for a in r.get('assets',[]) if 'bin-macos-arm64.tar.gz' in a['name']))")
           curl -fsSL -o /tmp/llama-macos.tar.gz "$LLAMA_URL"
           tar -xzf /tmp/llama-macos.tar.gz -C src-tauri/resources/binaries/llama --strip-components=1 || tar -xzf /tmp/llama-macos.tar.gz -C src-tauri/resources/binaries/llama
