@@ -3,18 +3,32 @@ use crate::engine::EngineManager;
 use crate::hardware::detect_hardware;
 use crate::models::{delete_model, download_model, list_models};
 use crate::paste::{copy_text_to_clipboard, paste_into_active_app};
-use crate::pipeline::{apply_snippets, build_entry, cleanup_transcript, transcribe_wav};
+use crate::pipeline::{
+    apply_snippets, build_entry, cleanup_transcript, join_streaming_segments, shared_http_client,
+    transcribe_wav, transcribe_wav_with_context,
+};
 use crate::store::AppStore;
 use crate::types::{
-    CleanupLevel, DictationEntry, DictionaryTerm, EngineStatus, HardwareInfo, ModelSpec,
-    OndaConfig, PillPayload, PillStatus, SnippetItem,
+    CleanupLevel, CleanupProvider, DictationEntry, DictionaryTerm, EngineStatus, HardwareInfo,
+    ModelSpec, OndaConfig, PillPayload, PillStatus, SnippetItem, SttProvider,
 };
+use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+pub struct StreamingResult {
+    pub committed_offset: usize,
+    pub segments: Vec<String>,
+}
+
+pub struct StreamingSession {
+    pub stop_flag: Arc<AtomicBool>,
+    pub handle: tauri::async_runtime::JoinHandle<StreamingResult>,
+}
 
 pub struct AppState {
     pub store: Arc<AppStore>,
@@ -23,6 +37,7 @@ pub struct AppState {
     pub is_recording: Arc<AtomicBool>,
     pub is_processing: Arc<AtomicBool>,
     pub sandbox_mode: Arc<AtomicBool>,
+    pub streaming: Mutex<Option<StreamingSession>>,
 }
 
 pub fn position_and_show_pill(app: &AppHandle, show: bool) {
@@ -76,6 +91,13 @@ pub async fn begin_dictation_flow(app: AppHandle, state: Arc<AppState>) -> Resul
         return Ok(());
     }
 
+    // Abort any stale streaming worker if one lingered
+    if let Some(stale) = state.streaming.lock().unwrap().take() {
+        stale.stop_flag.store(true, Ordering::SeqCst);
+        stale.handle.abort();
+    }
+
+    state.engine.touch_activity();
     let cfg = state.store.get_config();
     if let Err(e) = state
         .audio
@@ -86,6 +108,80 @@ pub async fn begin_dictation_flow(app: AppHandle, state: Arc<AppState>) -> Resul
         emit_pill(&app, &state, PillStatus::Error, e.clone());
         schedule_pill_hide(app.clone(), state.clone(), 2200);
         return Err(e);
+    }
+
+    // Spawn background chunked streaming transcription when enabled and STT backend is warm/ready
+    if cfg.streaming_enabled {
+        let stt_ready = match cfg.stt_provider {
+            SttProvider::Local => state.engine.is_whisper_running(),
+            SttProvider::Groq => !cfg.groq_api_key.trim().is_empty(),
+        };
+
+        if stt_ready {
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_clone = stop_flag.clone();
+            let audio = state.audio.clone();
+            let cfg_clone = cfg.clone();
+            let dictionary = state.store.get_dictionary();
+
+            let handle = tauri::async_runtime::spawn(async move {
+                let mut committed_offset: usize = 0;
+                let mut segments: Vec<String> = Vec::new();
+                let mut tick = tokio::time::interval(Duration::from_millis(250));
+                tick.tick().await; // skip immediate first tick
+
+                while !stop_clone.load(Ordering::SeqCst) {
+                    tick.tick().await;
+                    if stop_clone.load(Ordering::SeqCst) {
+                        break;
+                    }
+
+                    if let Some((wav_bytes, next_offset)) =
+                        audio.snapshot_wav_since(committed_offset)
+                    {
+                        if wav_bytes.is_empty() {
+                            // Pure silence chunk — advance cursor without calling STT
+                            committed_offset = next_offset;
+                            continue;
+                        }
+
+                        let prior_ctx = join_streaming_segments(&segments);
+                        let ctx_opt = if prior_ctx.is_empty() {
+                            None
+                        } else {
+                            Some(prior_ctx.as_str())
+                        };
+
+                        match transcribe_wav_with_context(
+                            wav_bytes,
+                            &cfg_clone,
+                            &dictionary,
+                            ctx_opt,
+                        )
+                        .await
+                        {
+                            Ok((text, _ms)) => {
+                                if !text.trim().is_empty() {
+                                    segments.push(text);
+                                }
+                                committed_offset = next_offset;
+                            }
+                            Err(_) => {
+                                // Leave committed_offset untouched so the final pass covers it cleanly
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                StreamingResult {
+                    committed_offset,
+                    segments,
+                }
+            });
+
+            *state.streaming.lock().unwrap() = Some(StreamingSession { stop_flag, handle });
+        }
     }
 
     emit_pill(&app, &state, PillStatus::Listening, "Hört zu…");
@@ -101,9 +197,20 @@ pub async fn finish_dictation_flow(
     }
 
     state.is_processing.store(true, Ordering::SeqCst);
+    state.engine.touch_activity();
+
+    // Signal streaming worker not to launch new chunks (any in-flight chunk finishes cleanly)
+    let streaming_session = state.streaming.lock().unwrap().take();
+    if let Some(ref session) = streaming_session {
+        session.stop_flag.store(true, Ordering::SeqCst);
+    }
+
     let recorded = match state.audio.stop_recording().await {
         Ok(audio) => audio,
         Err(e) => {
+            if let Some(session) = streaming_session {
+                session.handle.abort();
+            }
             state.is_processing.store(false, Ordering::SeqCst);
             emit_pill(&app, &state, PillStatus::Hidden, "");
             return Err(e);
@@ -112,6 +219,9 @@ pub async fn finish_dictation_flow(
 
     // Ignore accidental ultra-short taps (< 220 ms)
     if recorded.duration_ms < 220 {
+        if let Some(session) = streaming_session {
+            session.handle.abort();
+        }
         state.is_processing.store(false, Ordering::SeqCst);
         emit_pill(&app, &state, PillStatus::Hidden, "");
         return Ok(None);
@@ -124,21 +234,84 @@ pub async fn finish_dictation_flow(
 
     emit_pill(&app, &state, PillStatus::Transcribing, "Transkribiert…");
 
-    // Ensure local whisper-server (and llama-server if enabled) are running
+    // Ensure local servers are running ONLY if needed by the selected providers
     if let Err(e) = state.engine.ensure_started(&app, &cfg).await {
+        if let Some(session) = streaming_session {
+            session.handle.abort();
+        }
         state.is_processing.store(false, Ordering::SeqCst);
         emit_pill(&app, &state, PillStatus::Error, e.clone());
         schedule_pill_hide(app.clone(), state.clone(), 2800);
         return Err(e);
     }
 
-    let (raw_text, stt_ms) = match transcribe_wav(recorded.wav_bytes.clone(), &cfg, &dictionary).await {
-        Ok(res) => res,
-        Err(e) => {
-            state.is_processing.store(false, Ordering::SeqCst);
-            emit_pill(&app, &state, PillStatus::Error, e.clone());
-            schedule_pill_hide(app.clone(), state.clone(), 2800);
-            return Err(e);
+    // Collect any already-transcribed streaming prefix
+    let stream_res = if let Some(session) = streaming_session {
+        match tokio::time::timeout(Duration::from_secs(10), session.handle).await {
+            Ok(Ok(res)) => res,
+            _ => StreamingResult {
+                committed_offset: 0,
+                segments: Vec::new(),
+            },
+        }
+    } else {
+        StreamingResult {
+            committed_offset: 0,
+            segments: Vec::new(),
+        }
+    };
+
+    let (raw_text, stt_ms) = if stream_res.committed_offset > 0 {
+        let mut segments = stream_res.segments;
+        match recorded.wav_since(stream_res.committed_offset, 150) {
+            Ok(Some((tail_wav, _tail_ms))) => {
+                let prior = join_streaming_segments(&segments);
+                let ctx_opt = if prior.is_empty() {
+                    None
+                } else {
+                    Some(prior.as_str())
+                };
+                match transcribe_wav_with_context(tail_wav, &cfg, &dictionary, ctx_opt).await {
+                    Ok((tail_text, ms)) => {
+                        if !tail_text.trim().is_empty() {
+                            segments.push(tail_text);
+                        }
+                        (join_streaming_segments(&segments), ms)
+                    }
+                    Err(e) => {
+                        state.is_processing.store(false, Ordering::SeqCst);
+                        emit_pill(&app, &state, PillStatus::Error, e.clone());
+                        schedule_pill_hide(app.clone(), state.clone(), 2800);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(None) => {
+                // Everything was already transcribed in the background before key release!
+                (join_streaming_segments(&segments), 0)
+            }
+            Err(_) => {
+                // Safe fallback: transcribe complete WAV
+                match transcribe_wav(recorded.wav_bytes.clone(), &cfg, &dictionary).await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        state.is_processing.store(false, Ordering::SeqCst);
+                        emit_pill(&app, &state, PillStatus::Error, e.clone());
+                        schedule_pill_hide(app.clone(), state.clone(), 2800);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    } else {
+        match transcribe_wav(recorded.wav_bytes.clone(), &cfg, &dictionary).await {
+            Ok(res) => res,
+            Err(e) => {
+                state.is_processing.store(false, Ordering::SeqCst);
+                emit_pill(&app, &state, PillStatus::Error, e.clone());
+                schedule_pill_hide(app.clone(), state.clone(), 2800);
+                return Err(e);
+            }
         }
     };
 
@@ -150,37 +323,29 @@ pub async fn finish_dictation_flow(
 
     let with_snippets = apply_snippets(&raw_text, &snippets);
 
-    let engine_status = state.engine.status(&app, &cfg);
-    let should_clean = cfg.enable_ai_cleanup
+    let llama_running = state.engine.is_llama_running();
+    let will_call_llm = cfg.enable_ai_cleanup
         && cfg.cleanup_level != CleanupLevel::Raw
-        && engine_status.llama_running;
+        && match cfg.cleanup_provider {
+            CleanupProvider::Openrouter => !cfg.openrouter_api_key.trim().is_empty(),
+            CleanupProvider::Local => llama_running,
+            CleanupProvider::Instant => false,
+        };
 
-    let (cleaned_text, llm_ms, used_ai) = if should_clean {
+    if will_call_llm {
         emit_pill(&app, &state, PillStatus::Cleaning, "Bereinigt…");
-        match cleanup_transcript(&with_snippets, cfg.cleanup_level, &dictionary).await {
-            Ok((text, ms)) => (text, ms, true),
-            Err(_) => (with_snippets.clone(), 0, false),
-        }
-    } else {
-        (with_snippets.clone(), 0, false)
-    };
+    }
 
-    let entry = build_entry(
-        &recorded,
-        raw_text,
-        cleaned_text.clone(),
-        stt_ms,
-        llm_ms,
-        used_ai,
-        &cfg,
-        is_sandbox,
-    );
+    let cleanup = cleanup_transcript(&with_snippets, &cfg, &dictionary, llama_running).await;
+    let final_text = cleanup.text.clone();
+
+    let entry = build_entry(&recorded, raw_text, cleanup, stt_ms, &cfg, is_sandbox);
 
     let _ = state.store.push_history(entry.clone());
     let _ = app.emit("onda://dictation-complete", entry.clone());
 
     if !is_sandbox && cfg.auto_paste {
-        let text_to_paste = cleaned_text.clone();
+        let text_to_paste = final_text;
         let restore = cfg.restore_clipboard;
         let _ = tokio::task::spawn_blocking(move || {
             let _ = paste_into_active_app(&text_to_paste, restore);
@@ -188,6 +353,7 @@ pub async fn finish_dictation_flow(
         .await;
     }
 
+    state.engine.touch_activity();
     state.is_processing.store(false, Ordering::SeqCst);
     emit_pill(
         &app,
@@ -258,7 +424,9 @@ pub async fn update_config(
     let model_or_engine_changed = prev.selected_stt_model != config.selected_stt_model
         || prev.selected_llm_model != config.selected_llm_model
         || prev.gpu_backend != config.gpu_backend
-        || prev.enable_ai_cleanup != config.enable_ai_cleanup;
+        || prev.enable_ai_cleanup != config.enable_ai_cleanup
+        || prev.stt_provider != config.stt_provider
+        || prev.cleanup_provider != config.cleanup_provider;
 
     if model_or_engine_changed {
         let st = state.inner().clone();
@@ -320,40 +488,135 @@ pub async fn run_all_in_one_setup(
     let hw = detect_hardware();
     let mut cfg = state.store.get_config();
     cfg.selected_stt_model = stt_model_id.clone();
+
     if let Some(ref llm_id) = llm_model_id {
         cfg.selected_llm_model = llm_id.clone();
         cfg.enable_ai_cleanup = true;
-    } else {
+    } else if cfg.cleanup_provider == CleanupProvider::Local {
         cfg.enable_ai_cleanup = false;
     }
     state.store.save_config(cfg.clone())?;
 
-    // 1. Install local engines if missing
-    state
-        .engine
-        .install_engines(&app, cfg.gpu_backend, hw.cuda_version.as_deref())
-        .await?;
+    let need_local_stt = cfg.stt_provider == SttProvider::Local;
+    let need_local_llm =
+        cfg.cleanup_provider == CleanupProvider::Local && cfg.enable_ai_cleanup && llm_model_id.is_some();
 
-    // 2. Download Whisper STT model if missing
+    // 1. Install only needed local engines (skip heavy downloads for Groq / OpenRouter / Instant)
+    if need_local_stt || need_local_llm {
+        state
+            .engine
+            .install_needed_engines(
+                &app,
+                cfg.gpu_backend,
+                hw.cuda_version.as_deref(),
+                need_local_stt,
+                need_local_llm,
+            )
+            .await?;
+    }
+
+    // 2. Download Whisper STT model only when using local STT
     let models = list_models(state.store.data_dir(), &cfg);
-    if !models
-        .iter()
-        .any(|m| m.id == stt_model_id && m.is_installed)
+    if need_local_stt
+        && !models
+            .iter()
+            .any(|m| m.id == stt_model_id && m.is_installed)
     {
         download_model(&app, state.store.data_dir(), &stt_model_id).await?;
     }
 
-    // 3. Download optional Qwen3 Cleanup model if missing
-    if let Some(llm_id) = llm_model_id {
-        if !models.iter().any(|m| m.id == llm_id && m.is_installed) {
-            download_model(&app, state.store.data_dir(), &llm_id).await?;
+    // 3. Download optional Qwen3 Cleanup model only when using local LLM cleanup
+    if need_local_llm {
+        if let Some(llm_id) = llm_model_id {
+            if !models.iter().any(|m| m.id == llm_id && m.is_installed) {
+                download_model(&app, state.store.data_dir(), &llm_id).await?;
+            }
         }
     }
 
-    // 4. Start local servers
+    // 4. Start needed local servers and stop any unneeded ones
     let status = state.engine.ensure_started(&app, &cfg).await?;
     let _ = app.emit("onda://engine-status", status.clone());
     Ok(status)
+}
+
+#[tauri::command]
+pub async fn test_provider_connection(
+    provider: String,
+    api_key: String,
+    model: Option<String>,
+) -> Result<String, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("Bitte gib zuerst einen API-Key ein.".to_string());
+    }
+
+    let client = shared_http_client();
+    let started = Instant::now();
+
+    match provider.trim().to_lowercase().as_str() {
+        "openrouter" => {
+            let target_model = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or("google/gemini-2.5-flash-lite");
+
+            let payload = json!({
+                "model": target_model,
+                "max_tokens": 5,
+                "temperature": 0.0,
+                "messages": [
+                    { "role": "user", "content": "OK" }
+                ]
+            });
+
+            let resp = client
+                .post("https://openrouter.ai/api/v1/chat/completions")
+                .bearer_auth(key)
+                .header("HTTP-Referer", "https://github.com/c3dn/onda")
+                .header("X-Title", "Onda")
+                .timeout(Duration::from_secs(12))
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("OpenRouter nicht erreichbar: {}", e))?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(match status.as_u16() {
+                    401 => "Ungültiger OpenRouter API-Key (HTTP 401)".to_string(),
+                    402 => "Kein OpenRouter-Guthaben verfügbar (HTTP 402)".to_string(),
+                    404 => format!("Modell '{}' auf OpenRouter nicht gefunden (HTTP 404)", target_model),
+                    429 => "OpenRouter Rate-Limit erreicht (HTTP 429)".to_string(),
+                    _ => format!("OpenRouter Fehler (HTTP {})", status.as_u16()),
+                });
+            }
+
+            Ok(format!("Verbunden · {} ms", started.elapsed().as_millis()))
+        }
+        "groq" => {
+            let resp = client
+                .get("https://api.groq.com/openai/v1/models")
+                .bearer_auth(key)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .map_err(|e| format!("Groq nicht erreichbar: {}", e))?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(match status.as_u16() {
+                    401 => "Ungültiger Groq API-Key (HTTP 401)".to_string(),
+                    429 => "Groq Rate-Limit erreicht (HTTP 429)".to_string(),
+                    _ => format!("Groq Fehler (HTTP {})", status.as_u16()),
+                });
+            }
+
+            Ok(format!("Verbunden · {} ms", started.elapsed().as_millis()))
+        }
+        other => Err(format!("Unbekannter Provider: {}", other)),
+    }
 }
 
 #[tauri::command]
@@ -406,6 +669,10 @@ pub async fn stop_dictation(
 #[tauri::command]
 pub fn cancel_dictation(app: AppHandle, state: State<'_, Arc<AppState>>) {
     state.is_recording.store(false, Ordering::SeqCst);
+    if let Some(session) = state.streaming.lock().unwrap().take() {
+        session.stop_flag.store(true, Ordering::SeqCst);
+        session.handle.abort();
+    }
     state.audio.cancel_recording();
     emit_pill(&app, &state, PillStatus::Hidden, "");
 }
@@ -479,4 +746,37 @@ pub fn add_snippet(
 #[tauri::command]
 pub fn delete_snippet(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     state.store.delete_snippet(&id)
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<crate::updater::UpdateInfo, String> {
+    crate::updater::check_for_updates().await
+}
+
+#[tauri::command]
+pub async fn install_online_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    download_url: String,
+    asset_name: String,
+) -> Result<(), String> {
+    crate::updater::download_and_launch_update(&app, &download_url, &asset_name).await?;
+
+    // On Windows, stop local servers and exit so the NSIS installer can upgrade cleanly in place
+    #[cfg(target_os = "windows")]
+    {
+        state.engine.stop_all();
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            app_clone.exit(0);
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = state;
+    }
+
+    Ok(())
 }

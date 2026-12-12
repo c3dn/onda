@@ -7,19 +7,22 @@ mod paste;
 mod pipeline;
 mod store;
 mod types;
+mod updater;
 
 use audio::AudioManager;
 use commands::{
-    add_dictionary_term, add_snippet, begin_dictation_flow, cancel_dictation, clear_history,
-    copy_text, delete_dictionary_term, delete_history_entry, delete_snippet, download_model_by_id,
-    finish_dictation_flow, get_config, get_dictionary, get_engine_status, get_hardware_info,
-    get_history, get_snippets, list_available_models, list_microphones, register_active_hotkey,
-    remove_model_by_id, restart_engines, run_all_in_one_setup, set_sandbox_mode, start_dictation,
-    start_mic_test, stop_dictation, stop_mic_test, toggle_undo_ai_edit, update_config, AppState,
+    add_dictionary_term, add_snippet, begin_dictation_flow, cancel_dictation, check_for_updates,
+    clear_history, copy_text, delete_dictionary_term, delete_history_entry, delete_snippet,
+    download_model_by_id, finish_dictation_flow, get_config, get_dictionary, get_engine_status,
+    get_hardware_info, get_history, get_snippets, install_online_update, list_available_models,
+    list_microphones, register_active_hotkey, remove_model_by_id, restart_engines,
+    run_all_in_one_setup, set_sandbox_mode, start_dictation, start_mic_test, stop_dictation,
+    stop_mic_test, test_provider_connection, toggle_undo_ai_edit, update_config, AppState,
 };
 use engine::EngineManager;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use store::AppStore;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -88,6 +91,7 @@ pub fn run() {
                 is_recording: Arc::new(AtomicBool::new(false)),
                 is_processing: Arc::new(AtomicBool::new(false)),
                 sandbox_mode: Arc::new(AtomicBool::new(false)),
+                streaming: Mutex::new(None),
             });
 
             app.manage(state.clone());
@@ -104,6 +108,35 @@ pub fn run() {
                     let cfg = st.store.get_config();
                     if let Ok(status) = st.engine.ensure_started(&app_handle, &cfg).await {
                         let _ = app_handle.emit("onda://engine-status", status);
+                    }
+                });
+            }
+
+            // Idle VRAM Auto-Unload watchdog: checks every 60s and unloads local llama-server
+            // after `idle_unload_minutes` of inactivity so GPU VRAM is freed for gaming.
+            {
+                let app_handle = app.handle().clone();
+                let st = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(60));
+                    interval.tick().await; // skip immediate first tick
+                    loop {
+                        interval.tick().await;
+                        let cfg = st.store.get_config();
+                        if cfg.idle_unload_minutes == 0 {
+                            continue;
+                        }
+                        if st.is_recording.load(Ordering::SeqCst)
+                            || st.is_processing.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        let threshold = Duration::from_secs(cfg.idle_unload_minutes as u64 * 60);
+                        if st.engine.is_llama_running() && st.engine.idle_duration() >= threshold {
+                            st.engine.stop_llama();
+                            let status = st.engine.status(&app_handle, &cfg);
+                            let _ = app_handle.emit("onda://engine-status", status);
+                        }
                     }
                 });
             }
@@ -195,6 +228,7 @@ pub fn run() {
             remove_model_by_id,
             get_engine_status,
             run_all_in_one_setup,
+            test_provider_connection,
             restart_engines,
             list_microphones,
             start_mic_test,
@@ -214,6 +248,8 @@ pub fn run() {
             get_snippets,
             add_snippet,
             delete_snippet,
+            check_for_updates,
+            install_online_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Onda");

@@ -10,6 +10,35 @@ use tokio::sync::oneshot;
 pub struct RecordedAudio {
     pub wav_bytes: Vec<u8>,
     pub duration_ms: u64,
+    pub raw_samples: Vec<f32>,
+    pub sample_rate: u32,
+}
+
+impl RecordedAudio {
+    /// Encodes only the remaining tail starting from `offset_samples` into 16 kHz mono WAV.
+    /// Returns `Ok(None)` when the tail is shorter than `min_duration_ms` or completely silent.
+    pub fn wav_since(
+        &self,
+        offset_samples: usize,
+        min_duration_ms: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>, String> {
+        if offset_samples >= self.raw_samples.len() || self.sample_rate == 0 {
+            return Ok(None);
+        }
+        let slice = &self.raw_samples[offset_samples..];
+        let tail_ms = ((slice.len() as u64) * 1000) / (self.sample_rate as u64);
+        if tail_ms < min_duration_ms || is_effectively_silent(slice) {
+            return Ok(None);
+        }
+        let resampled = resample_to_16khz(slice, self.sample_rate);
+        let wav = encode_wav_16k(&resampled)?;
+        Ok(Some((wav, tail_ms)))
+    }
+}
+
+struct CaptureReadHandle {
+    samples: Arc<Mutex<Vec<f32>>>,
+    sample_rate: u32,
 }
 
 enum AudioCmd {
@@ -32,16 +61,104 @@ enum AudioCmd {
 
 pub struct AudioManager {
     tx: Sender<AudioCmd>,
+    active_capture: Arc<Mutex<Option<CaptureReadHandle>>>,
 }
 
 impl AudioManager {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel::<AudioCmd>();
+        let active_capture = Arc::new(Mutex::new(None));
+        let worker_capture = active_capture.clone();
         std::thread::Builder::new()
             .name("onda-audio".into())
-            .spawn(move || audio_worker(rx))
+            .spawn(move || audio_worker(rx, worker_capture))
             .expect("Failed to spawn audio thread");
-        Self { tx }
+        Self { tx, active_capture }
+    }
+
+    /// Takes a streaming chunk snapshot from the live recording buffer starting at `offset_samples`.
+    /// Only triggers once at least 3.5s of unprocessed audio exist, preferring a natural pause/silence
+    /// boundary so words are never cut mid-syllable.
+    /// Returns `Some((wav_bytes, new_offset_samples))`. If the chunk is pure silence, `wav_bytes` is empty
+    /// so the caller can advance `offset_samples` without calling STT.
+    pub fn snapshot_wav_since(&self, offset_samples: usize) -> Option<(Vec<u8>, usize)> {
+        let (samples_arc, sample_rate) = {
+            let guard = self.active_capture.lock().ok()?;
+            let handle = guard.as_ref()?;
+            (handle.samples.clone(), handle.sample_rate)
+        };
+
+        if sample_rate == 0 {
+            return None;
+        }
+
+        let min_samples = (sample_rate as usize * 35) / 10; // 3.5 s
+        let max_samples = sample_rate as usize * 5; // 5.0 s
+        let search_floor_offset = (sample_rate as usize * 26) / 10; // 2.6 s
+        let window_len = ((sample_rate as usize) * 120 / 1000).max(160); // 120 ms window
+        let step = (window_len / 2).max(1);
+
+        let (chunk, split_end) = {
+            let guard = samples_arc.lock().ok()?;
+            let total = guard.len();
+            if total < offset_samples + min_samples {
+                return None;
+            }
+
+            let search_start = (offset_samples + search_floor_offset)
+                .min(total.saturating_sub(window_len));
+            let mut chosen_split: Option<usize> = None;
+            let mut quietest_rms = f32::MAX;
+            let mut quietest_mid = total;
+
+            if total >= window_len && search_start + window_len <= total {
+                let mut pos = total - window_len;
+                loop {
+                    let slice = &guard[pos..pos + window_len];
+                    let rms = window_rms(slice);
+                    let mid = pos + window_len / 2;
+
+                    if rms < quietest_rms {
+                        quietest_rms = rms;
+                        quietest_mid = mid;
+                    }
+
+                    // Natural speech pause detected
+                    if rms < 0.015 {
+                        chosen_split = Some(mid);
+                        break;
+                    }
+
+                    if pos < search_start + step {
+                        break;
+                    }
+                    pos -= step;
+                }
+            }
+
+            let split_end = if let Some(mid) = chosen_split {
+                mid
+            } else if total >= offset_samples + max_samples {
+                quietest_mid
+            } else {
+                // Wait a bit longer for a natural pause before forcing a split
+                return None;
+            };
+
+            if split_end <= offset_samples {
+                return None;
+            }
+
+            (guard[offset_samples..split_end].to_vec(), split_end)
+        };
+
+        if is_effectively_silent(&chunk) {
+            return Some((Vec::new(), split_end));
+        }
+
+        let resampled = resample_to_16khz(&chunk, sample_rate);
+        let wav = encode_wav_16k(&resampled).ok()?;
+        Some((wav, split_end))
     }
 
     pub fn list_microphones() -> Vec<String> {
@@ -122,7 +239,10 @@ struct ActiveCapture {
     started_at: Instant,
 }
 
-fn audio_worker(rx: mpsc::Receiver<AudioCmd>) {
+fn audio_worker(
+    rx: mpsc::Receiver<AudioCmd>,
+    active_capture: Arc<Mutex<Option<CaptureReadHandle>>>,
+) {
     let mut recording: Option<ActiveCapture> = None;
     let mut mic_test: Option<cpal::Stream> = None;
 
@@ -136,9 +256,14 @@ fn audio_worker(rx: mpsc::Receiver<AudioCmd>) {
                 // Stop any active test stream so we don't contend on exclusive devices
                 drop(mic_test.take());
                 drop(recording.take());
+                *active_capture.lock().unwrap() = None;
 
                 match open_input_stream(device_name.as_deref(), true, app) {
                     Ok((stream, samples, sample_rate)) => {
+                        *active_capture.lock().unwrap() = Some(CaptureReadHandle {
+                            samples: samples.clone(),
+                            sample_rate,
+                        });
                         recording = Some(ActiveCapture {
                             _stream: stream,
                             samples,
@@ -153,6 +278,7 @@ fn audio_worker(rx: mpsc::Receiver<AudioCmd>) {
                 }
             }
             AudioCmd::StopRecording { reply } => {
+                *active_capture.lock().unwrap() = None;
                 if let Some(cap) = recording.take() {
                     drop(cap._stream);
                     let duration_ms = cap.started_at.elapsed().as_millis() as u64;
@@ -166,6 +292,8 @@ fn audio_worker(rx: mpsc::Receiver<AudioCmd>) {
                                 let _ = reply.send(Ok(RecordedAudio {
                                     wav_bytes,
                                     duration_ms,
+                                    raw_samples,
+                                    sample_rate: cap.sample_rate,
                                 }));
                             }
                             Err(e) => {
@@ -178,6 +306,7 @@ fn audio_worker(rx: mpsc::Receiver<AudioCmd>) {
                 }
             }
             AudioCmd::CancelRecording => {
+                *active_capture.lock().unwrap() = None;
                 recording = None;
             }
             AudioCmd::StartMicTest {
@@ -398,6 +527,31 @@ fn resample_to_16khz(input: &[f32], src_rate: u32) -> Vec<f32> {
         out.push(a + (b - a) * frac);
     }
     out
+}
+
+fn window_rms(slice: &[f32]) -> f32 {
+    if slice.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = slice.iter().map(|s| s * s).sum();
+    (sum_sq / slice.len() as f32).sqrt()
+}
+
+fn is_effectively_silent(slice: &[f32]) -> bool {
+    if slice.is_empty() {
+        return true;
+    }
+    let mut max_abs = 0.0f32;
+    let mut sum_sq = 0.0f32;
+    for &s in slice {
+        let a = s.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+        sum_sq += s * s;
+    }
+    let rms = (sum_sq / slice.len() as f32).sqrt();
+    max_abs < 0.008 && rms < 0.0015
 }
 
 fn encode_wav_16k(samples: &[f32]) -> Result<Vec<u8>, String> {

@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
-import { Check, Sparkles, X, AlertCircle } from "lucide-react";
+import { AlertCircle, Check, Sparkles, X } from "lucide-react";
 import { ondaApi } from "../lib/tauri";
 import type { AudioLevelPayload, PillPayload } from "../types/onda";
 import { LiveWaveform } from "./OndaMark";
 
-const INITIAL_BARS = Array.from({ length: 18 }, () => 0.14);
+const INITIAL_BARS = Array.from({ length: 16 }, () => 0.16);
 
 function formatElapsed(ms: number): string {
   const totalSec = Math.floor(ms / 1000);
@@ -31,20 +31,24 @@ export function PillApp() {
     let unlistenPill: (() => void) | undefined;
     let unlistenAudio: (() => void) | undefined;
 
-    ondaApi.onPillState((payload) => {
-      setPill(payload);
-      if (payload.status !== "listening") {
-        setAudio((prev) => ({ ...prev, bars: INITIAL_BARS }));
-      }
-    }).then((fn) => {
-      unlistenPill = fn;
-    });
+    ondaApi
+      .onPillState((payload) => {
+        setPill(payload);
+        if (payload.status !== "listening") {
+          setAudio((prev) => ({ ...prev, bars: INITIAL_BARS }));
+        }
+      })
+      .then((fn) => {
+        unlistenPill = fn;
+      });
 
-    ondaApi.onAudioLevel((payload) => {
-      setAudio(payload);
-    }).then((fn) => {
-      unlistenAudio = fn;
-    });
+    ondaApi
+      .onAudioLevel((payload) => {
+        setAudio(payload);
+      })
+      .then((fn) => {
+        unlistenAudio = fn;
+      });
 
     return () => {
       unlistenPill?.();
@@ -58,88 +62,96 @@ export function PillApp() {
   const isError = pill.status === "error";
 
   const borderColor = isListening
-    ? "rgba(240, 93, 78, 0.45)"
+    ? "rgba(240, 100, 88, 0.72)"
     : isProcessing
-      ? "rgba(232, 155, 76, 0.42)"
+      ? "rgba(232, 164, 88, 0.64)"
       : isDone
-        ? "rgba(76, 195, 138, 0.42)"
+        ? "rgba(90, 200, 144, 0.62)"
         : isError
-          ? "rgba(240, 93, 78, 0.55)"
+          ? "rgba(240, 100, 88, 0.78)"
           : "rgba(255, 255, 255, 0.12)";
 
   return (
     <div className="w-screen h-screen flex items-center justify-center p-2 bg-transparent">
       <div
-        className="flex items-center justify-between gap-3 px-4 h-[50px] min-w-[264px] max-w-[280px] rounded-full"
+        role="status"
+        aria-live="polite"
+        className="w-[256px] h-[44px] flex items-center justify-between gap-2.5 px-3.5 rounded-full"
         style={{
-          background: "rgba(13, 15, 19, 0.94)",
-          backdropFilter: "blur(18px)",
-          WebkitBackdropFilter: "blur(18px)",
-          boxShadow: `0 12px 30px rgba(0, 0, 0, 0.52), 0 0 0 1px ${borderColor}`,
-          transition: "box-shadow 180ms cubic-bezier(0.23, 1, 0.32, 1)",
+          background: "rgba(16, 16, 20, 0.96)",
+          border: `1px solid ${borderColor}`,
+          transition: "border-color 180ms cubic-bezier(0.22, 1, 0.36, 1)",
         }}
       >
-        {/* Left Status Indicator */}
-        <div className="flex items-center gap-2 shrink-0">
+        {/* Left Status Cue */}
+        <div className="flex items-center justify-center w-4 shrink-0">
           {isListening && (
             <span
-              className="w-2.5 h-2.5 rounded-full animate-pulse"
-              style={{
-                background: "var(--signal-live)",
-                boxShadow: "0 0 10px rgba(240, 93, 78, 0.8)",
-              }}
+              className="w-2 h-2 rounded-full live-dot-pulse"
+              style={{ background: "var(--signal-live)" }}
             />
           )}
           {isProcessing && (
-            <Sparkles size={14} style={{ color: "var(--accent)" }} className="animate-pulse" />
+            <Sparkles size={14} strokeWidth={1.75} style={{ color: "var(--accent)" }} />
           )}
-          {isDone && <Check size={15} style={{ color: "var(--signal-ok)" }} />}
-          {isError && <AlertCircle size={15} style={{ color: "var(--signal-live)" }} />}
+          {isDone && (
+            <Check size={14} strokeWidth={1.75} style={{ color: "var(--signal-ok)" }} />
+          )}
+          {isError && (
+            <AlertCircle size={14} strokeWidth={1.75} style={{ color: "var(--signal-live)" }} />
+          )}
           {!isListening && !isProcessing && !isDone && !isError && (
-            <span className="w-2 h-2 rounded-full" style={{ background: "var(--ink-tertiary)" }} />
+            <span
+              className="w-1.5 h-1.5 rounded-full"
+              style={{ background: "var(--ink-tertiary)" }}
+            />
           )}
         </div>
 
-        {/* Center Live Waveform or Status Copy */}
+        {/* Center Waveform or Copy */}
         <div className="flex-1 flex items-center justify-center min-w-0">
           {isListening ? (
-            <LiveWaveform bars={audio.bars} mode="listening" height={24} />
+            <LiveWaveform bars={audio.bars} mode="listening" height={20} barCount={16} />
           ) : isProcessing ? (
-            <div className="flex items-center gap-2.5">
-              <LiveWaveform bars={INITIAL_BARS} mode="processing" height={18} />
-              <span className="text-[12px] font-medium tracking-tight text-[#F3F2EE] truncate">
+            <div className="flex items-center gap-2 min-w-0">
+              <LiveWaveform bars={INITIAL_BARS} mode="processing" height={15} barCount={10} />
+              <span className="text-[12px] font-medium text-[#F5F4F0] truncate">
                 {pill.message}
               </span>
             </div>
           ) : isDone ? (
-            <span className="text-[12px] font-medium text-[#E9F8F0] truncate">
-              Eingefügt · <span className="font-mono-num opacity-80">{pill.message}</span>
+            <span className="text-[12px] font-medium text-[#F5F4F0] truncate">
+              Eingefügt{" "}
+              <span className="font-mono-num text-[#AAA8A2] ml-1">{pill.message}</span>
             </span>
           ) : isError ? (
-            <span className="text-[11.5px] font-medium text-[#FCA5A5] truncate">
+            <span className="text-[11.5px] font-medium text-[#F06458] truncate">
               {pill.message}
             </span>
           ) : (
-            <span className="text-[12px] text-[#A8A6A0]">{pill.message}</span>
+            <span className="text-[12px] text-[#AAA8A2] truncate">{pill.message}</span>
           )}
         </div>
 
-        {/* Right Timer or Cancel */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          {isListening && (
+        {/* Right Telemetry / Cancel */}
+        <div className="flex items-center gap-1 shrink-0">
+          {isListening ? (
             <>
-              <span className="font-mono-num text-[11px] text-[#A8A6A0]">
+              <span className="font-mono-num text-[11px] text-[#AAA8A2]">
                 {formatElapsed(audio.elapsedMs)}
               </span>
               <button
                 type="button"
                 onClick={() => ondaApi.cancelDictation()}
+                aria-label="Diktat abbrechen"
                 title="Abbrechen"
-                className="w-6 h-6 rounded-full flex items-center justify-center text-[#8B8983] hover:text-[#F3F2EE] hover:bg-white/10 transition-colors cursor-pointer border-0 bg-transparent"
+                className="w-6 h-6 rounded-full flex items-center justify-center text-[#7D7B76] hover:text-[#F5F4F0] hover:bg-white/10 transition-colors cursor-pointer border-0 bg-transparent"
               >
-                <X size={13} />
+                <X size={13} strokeWidth={1.75} />
               </button>
             </>
+          ) : (
+            <span className="w-3" aria-hidden="true" />
           )}
         </div>
       </div>

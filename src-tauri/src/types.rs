@@ -49,6 +49,35 @@ pub enum DictationLanguage {
     En,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SttProvider {
+    #[default]
+    Local,
+    Groq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CleanupProvider {
+    Local,
+    Openrouter,
+    #[default]
+    Instant,
+}
+
+fn default_openrouter_model() -> String {
+    "google/gemini-2.5-flash-lite".to_string()
+}
+
+fn default_idle_unload_minutes() -> u32 {
+    5
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OndaConfig {
@@ -67,6 +96,20 @@ pub struct OndaConfig {
     pub show_pill: bool,
     pub launch_at_login: bool,
     pub theme: String,
+    #[serde(default)]
+    pub stt_provider: SttProvider,
+    #[serde(default)]
+    pub cleanup_provider: CleanupProvider,
+    #[serde(default)]
+    pub openrouter_api_key: String,
+    #[serde(default = "default_openrouter_model")]
+    pub openrouter_model: String,
+    #[serde(default)]
+    pub groq_api_key: String,
+    #[serde(default = "default_idle_unload_minutes")]
+    pub idle_unload_minutes: u32,
+    #[serde(default = "default_true")]
+    pub streaming_enabled: bool,
 }
 
 impl Default for OndaConfig {
@@ -95,6 +138,13 @@ impl Default for OndaConfig {
             show_pill: true,
             launch_at_login: false,
             theme: "dark".to_string(),
+            stt_provider: SttProvider::Local,
+            cleanup_provider: CleanupProvider::Instant,
+            openrouter_api_key: String::new(),
+            openrouter_model: default_openrouter_model(),
+            groq_api_key: String::new(),
+            idle_unload_minutes: default_idle_unload_minutes(),
+            streaming_enabled: true,
         }
     }
 }
@@ -170,6 +220,10 @@ pub struct DictationEntry {
     pub used_ai_cleanup: bool,
     pub reverted_to_raw: bool,
     pub is_sandbox: bool,
+    #[serde(default)]
+    pub stt_provider_label: String,
+    #[serde(default)]
+    pub cleanup_provider_label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

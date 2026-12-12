@@ -1,10 +1,12 @@
 use crate::models::{download_file_with_progress, model_path};
-use crate::types::{DownloadProgress, EngineStatus, GpuBackend, OndaConfig};
+use crate::types::{
+    CleanupProvider, DownloadProgress, EngineStatus, GpuBackend, OndaConfig, SttProvider,
+};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(target_os = "windows")]
@@ -16,6 +18,32 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub const WHISPER_PORT: u16 = 48120;
 pub const LLAMA_PORT: u16 = 48121;
 
+static HEALTH_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static GITHUB_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn health_client() -> &'static reqwest::Client {
+    HEALTH_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .pool_max_idle_per_host(4)
+            .tcp_nodelay(true)
+            .build()
+            .expect("Failed to create health reqwest client")
+    })
+}
+
+fn github_client() -> &'static reqwest::Client {
+    GITHUB_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("Onda/0.2.0")
+            .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
+            .tcp_nodelay(true)
+            .build()
+            .expect("Failed to create GitHub reqwest client")
+    })
+}
+
 pub struct EngineManager {
     data_dir: PathBuf,
     whisper_child: Mutex<Option<Child>>,
@@ -23,6 +51,7 @@ pub struct EngineManager {
     active_whisper_model: Mutex<Option<String>>,
     active_llama_model: Mutex<Option<String>>,
     last_error: Mutex<Option<String>>,
+    last_activity: Mutex<Instant>,
 }
 
 impl EngineManager {
@@ -34,7 +63,24 @@ impl EngineManager {
             active_whisper_model: Mutex::new(None),
             active_llama_model: Mutex::new(None),
             last_error: Mutex::new(None),
+            last_activity: Mutex::new(Instant::now()),
         }
+    }
+
+    pub fn touch_activity(&self) {
+        *self.last_activity.lock().unwrap() = Instant::now();
+    }
+
+    pub fn idle_duration(&self) -> Duration {
+        self.last_activity.lock().unwrap().elapsed()
+    }
+
+    pub fn is_whisper_running(&self) -> bool {
+        is_child_alive(&self.whisper_child)
+    }
+
+    pub fn is_llama_running(&self) -> bool {
+        is_child_alive(&self.llama_child)
     }
 
     fn engines_dir(&self) -> PathBuf {
@@ -125,19 +171,35 @@ impl EngineManager {
         }
     }
 
-    pub async fn install_engines(
+    pub async fn install_needed_engines(
         &self,
         app: &AppHandle,
         backend: GpuBackend,
         cuda_version: Option<&str>,
+        need_whisper: bool,
+        need_llama: bool,
     ) -> Result<(), String> {
-        // Install Whisper engine if missing
-        if self.find_whisper_binary(app).is_none() {
-            install_whisper_engine(app, &self.whisper_dir(), backend).await?;
+        // Install Whisper engine if needed and missing
+        if need_whisper {
+            if self.find_whisper_binary(app).is_none() {
+                install_whisper_engine(app, &self.whisper_dir(), &self.llama_dir(), backend)
+                    .await?;
+            } else {
+                // Repair missing CUDA 12.4 runtime DLLs on existing Windows CUDA installs
+                #[cfg(target_os = "windows")]
+                if backend == GpuBackend::Cuda {
+                    if let Some(bin) = find_file_recursive(&self.whisper_dir(), "whisper-server.exe")
+                    {
+                        if let Some(bin_dir) = bin.parent() {
+                            let _ = ensure_windows_cuda12_dlls(app, bin_dir, &self.llama_dir()).await;
+                        }
+                    }
+                }
+            }
         }
 
-        // Install Llama engine if missing
-        if self.find_llama_binary(app).is_none() {
+        // Install Llama engine if needed and missing
+        if need_llama && self.find_llama_binary(app).is_none() {
             install_llama_engine(app, &self.llama_dir(), backend, cuda_version).await?;
         }
 
@@ -150,29 +212,44 @@ impl EngineManager {
         config: &OndaConfig,
     ) -> Result<EngineStatus, String> {
         *self.last_error.lock().unwrap() = None;
+        self.touch_activity();
 
-        // 1. Start Whisper server if binary + model exist
-        if let (Some(bin), Some(m_path)) = (
-            self.find_whisper_binary(app),
-            model_path(&self.data_dir, &config.selected_stt_model),
-        ) {
-            if m_path.is_file() {
-                let needs_restart = !is_child_alive(&self.whisper_child)
-                    || self.active_whisper_model.lock().unwrap().as_deref()
-                        != Some(&config.selected_stt_model);
+        // 1. Start Whisper server ONLY when local STT is active; otherwise stop to free VRAM
+        if config.stt_provider == SttProvider::Local {
+            if let (Some(bin), Some(m_path)) = (
+                self.find_whisper_binary(app),
+                model_path(&self.data_dir, &config.selected_stt_model),
+            ) {
+                if m_path.is_file() {
+                    let needs_restart = !is_child_alive(&self.whisper_child)
+                        || self.active_whisper_model.lock().unwrap().as_deref()
+                            != Some(&config.selected_stt_model);
 
-                if needs_restart {
-                    self.stop_whisper();
-                    self.spawn_whisper(&bin, &m_path, config)?;
-                    wait_for_health(WHISPER_PORT, Duration::from_secs(20)).await?;
-                    *self.active_whisper_model.lock().unwrap() =
-                        Some(config.selected_stt_model.clone());
+                    if needs_restart {
+                        // Ensure CUDA 12.4 runtime DLLs sit alongside whisper-server.exe on Windows
+                        #[cfg(target_os = "windows")]
+                        if config.gpu_backend == GpuBackend::Cuda && bin.starts_with(self.whisper_dir())
+                        {
+                            if let Some(bin_dir) = bin.parent() {
+                                let _ = ensure_windows_cuda12_dlls(app, bin_dir, &self.llama_dir())
+                                    .await;
+                            }
+                        }
+
+                        self.stop_whisper();
+                        self.spawn_whisper(&bin, &m_path, config)?;
+                        wait_for_health(WHISPER_PORT, Duration::from_secs(20)).await?;
+                        *self.active_whisper_model.lock().unwrap() =
+                            Some(config.selected_stt_model.clone());
+                    }
                 }
             }
+        } else {
+            self.stop_whisper();
         }
 
-        // 2. Start Llama server if AI cleanup is enabled and binary + model exist
-        if config.enable_ai_cleanup {
+        // 2. Start Llama server ONLY when local AI cleanup is active; otherwise stop immediately (0 MB VRAM)
+        if config.cleanup_provider == CleanupProvider::Local && config.enable_ai_cleanup {
             if let (Some(bin), Some(m_path)) = (
                 self.find_llama_binary(app),
                 model_path(&self.data_dir, &config.selected_llm_model),
@@ -199,6 +276,12 @@ impl EngineManager {
     }
 
     fn spawn_whisper(&self, bin: &Path, model: &Path, config: &OndaConfig) -> Result<(), String> {
+        let threads = (std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8)
+            / 2)
+        .clamp(4, 8);
+
         let mut cmd = Command::new(bin);
         cmd.arg("--model")
             .arg(model)
@@ -206,6 +289,11 @@ impl EngineManager {
             .arg("127.0.0.1")
             .arg("--port")
             .arg(WHISPER_PORT.to_string())
+            .arg("--threads")
+            .arg(threads.to_string())
+            .arg("--beam-size")
+            .arg("1")
+            .arg("--no-timestamps")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
@@ -242,7 +330,11 @@ impl EngineManager {
             .arg("-ngl")
             .arg(ngl)
             .arg("-c")
-            .arg("4096")
+            .arg("2048")
+            .arg("-b")
+            .arg("512")
+            .arg("--flash-attn")
+            .arg("auto")
             .arg("--reasoning-budget")
             .arg("0")
             .stdout(Stdio::null())
@@ -306,12 +398,9 @@ fn is_child_alive(slot: &Mutex<Option<Child>>) -> bool {
 }
 
 async fn wait_for_health(port: u16, timeout: Duration) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = health_client();
     let url = format!("http://127.0.0.1:{}/health", port);
-    let started = std::time::Instant::now();
+    let started = Instant::now();
 
     while started.elapsed() < timeout {
         if let Ok(resp) = client.get(&url).send().await {
@@ -319,7 +408,7 @@ async fn wait_for_health(port: u16, timeout: Duration) -> Result<(), String> {
                 return Ok(());
             }
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
     Err(format!(
@@ -340,10 +429,7 @@ struct GhAsset {
 }
 
 async fn fetch_latest_assets(repo: &str) -> Result<Vec<GhAsset>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Onda/0.1.0")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = github_client();
 
     let url = format!("https://api.github.com/repos/{}/releases?per_page=10", repo);
     let releases: Vec<GhRelease> = client
@@ -364,9 +450,74 @@ async fn fetch_latest_assets(repo: &str) -> Result<Vec<GhAsset>, String> {
     Err(format!("Keine vorkompilierten Binaries in {} gefunden", repo))
 }
 
+#[cfg(target_os = "windows")]
+const CUDA_12_RUNTIME_DLLS: &[&str] = &["cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"];
+
+#[cfg(target_os = "windows")]
+async fn ensure_windows_cuda12_dlls(
+    app: &AppHandle,
+    target_bin_dir: &Path,
+    fallback_search_dir: &Path,
+) -> Result<(), String> {
+    let all_present = CUDA_12_RUNTIME_DLLS
+        .iter()
+        .all(|dll| target_bin_dir.join(dll).is_file());
+    if all_present {
+        return Ok(());
+    }
+
+    // Fast path: reuse CUDA 12.4 DLLs if already present in llama engine dir
+    if fallback_search_dir.is_dir() {
+        let mut copied_all = true;
+        for dll in CUDA_12_RUNTIME_DLLS {
+            let dest = target_bin_dir.join(dll);
+            if !dest.is_file() {
+                if let Some(existing) = find_file_recursive(fallback_search_dir, dll) {
+                    if std::fs::copy(&existing, &dest).is_err() {
+                        copied_all = false;
+                    }
+                } else {
+                    copied_all = false;
+                }
+            }
+        }
+        if copied_all {
+            return Ok(());
+        }
+    }
+
+    // Download cudart-llama-bin-win-cuda-12.4-x64.zip from ggml-org/llama.cpp releases
+    let llama_assets = fetch_latest_assets("ggml-org/llama.cpp").await?;
+    let rt_asset = find_matching_asset(
+        &llama_assets,
+        &[
+            "cudart-llama-bin-win-cuda-12.4-x64.zip",
+            "cudart-llama-bin-win-cuda-12",
+        ],
+    )
+    .ok_or_else(|| "CUDA 12.4 Runtime-DLLs nicht in llama.cpp Releases gefunden".to_string())?;
+
+    let rt_archive = target_bin_dir.join(&rt_asset.name);
+    download_file_with_progress(
+        app,
+        "engine-whisper-cudart",
+        "CUDA 12.4 Runtime DLLs (Whisper GPU)",
+        &rt_asset.browser_download_url,
+        &rt_archive,
+    )
+    .await?;
+
+    emit_extracting(app, "engine-whisper-cudart", "Installiere CUDA DLLs…");
+    extract_dlls_flat(&rt_archive, target_bin_dir)?;
+    let _ = std::fs::remove_file(&rt_archive);
+    emit_done(app, "engine-whisper-cudart", "CUDA 12.4 Runtime bereit");
+    Ok(())
+}
+
 async fn install_whisper_engine(
     app: &AppHandle,
     dest_dir: &Path,
+    llama_dir: &Path,
     backend: GpuBackend,
 ) -> Result<(), String> {
     let _ = tokio::fs::create_dir_all(dest_dir).await;
@@ -375,7 +526,7 @@ async fn install_whisper_engine(
     {
         // On macOS, our release DMG bundles whisper-server with Metal natively.
         // In dev/source mode, guide the user or check brew whisper-cpp.
-        let _ = (app, backend);
+        let _ = (app, llama_dir, backend);
         if find_in_path("whisper-server").is_some() {
             return Ok(());
         }
@@ -413,13 +564,23 @@ async fn install_whisper_engine(
         emit_extracting(app, "engine-whisper", "Entpacke Whisper Engine…");
         extract_archive(&archive_path, dest_dir)?;
         let _ = std::fs::remove_file(&archive_path);
+
+        // Critical Windows CUDA fix: whisper-bin-win-cuda-12.4.0-x64.zip requires CUDA 12.4 runtime DLLs
+        // (cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll) in the same folder as whisper-server.exe
+        if backend == GpuBackend::Cuda && asset.name.to_lowercase().contains("cuda") {
+            let bin_dir = find_file_recursive(dest_dir, "whisper-server.exe")
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(|| dest_dir.to_path_buf());
+            ensure_windows_cuda12_dlls(app, &bin_dir, llama_dir).await?;
+        }
+
         emit_done(app, "engine-whisper", "Whisper Engine bereit");
         Ok(())
     }
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let _ = (app, backend);
+        let _ = (app, llama_dir, backend);
         Err("Automatischer Engine-Download unterstützt aktuell Windows und macOS.".to_string())
     }
 }
@@ -512,7 +673,10 @@ async fn install_llama_engine(
                 find_matching_asset(&assets, &cudart_patterns)
             };
             if let Some(rt_asset) = matching_rt {
-                let rt_archive = dest_dir.join(&rt_asset.name);
+                let llama_bin_dir = find_file_recursive(dest_dir, "llama-server.exe")
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| dest_dir.to_path_buf());
+                let rt_archive = llama_bin_dir.join(&rt_asset.name);
                 download_file_with_progress(
                     app,
                     "engine-cudart",
@@ -521,7 +685,7 @@ async fn install_llama_engine(
                     &rt_archive,
                 )
                 .await?;
-                extract_archive(&rt_archive, dest_dir)?;
+                extract_dlls_flat(&rt_archive, &llama_bin_dir)?;
                 let _ = std::fs::remove_file(&rt_archive);
             }
         }
@@ -539,22 +703,45 @@ async fn install_llama_engine(
 
 fn find_matching_asset<'a>(assets: &'a [GhAsset], patterns: &[&str]) -> Option<&'a GhAsset> {
     for pat in patterns {
-        if let Some(found) = assets
-            .iter()
-            .find(|a| a.name.to_lowercase().contains(&pat.to_lowercase()) && !a.name.starts_with("cudart-"))
-        {
-            return Some(found);
-        }
-        if pat.starts_with("cudart-") {
+        let lower_pat = pat.to_lowercase();
+        if lower_pat.starts_with("cudart-") {
             if let Some(found) = assets
                 .iter()
-                .find(|a| a.name.to_lowercase().contains(&pat.to_lowercase()))
+                .find(|a| a.name.to_lowercase().contains(&lower_pat))
             {
                 return Some(found);
             }
+        } else if let Some(found) = assets.iter().find(|a| {
+            let name = a.name.to_lowercase();
+            name.contains(&lower_pat) && !name.starts_with("cudart-")
+        }) {
+            return Some(found);
         }
     }
     None
+}
+
+#[cfg(target_os = "windows")]
+fn extract_dlls_flat(archive: &Path, dest: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(enclosed) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let Some(file_name) = enclosed.file_name() else {
+            continue;
+        };
+        let out_path = dest.join(file_name);
+        let mut outfile = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut outfile).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {

@@ -3,6 +3,8 @@ export type CleanupLevel = "raw" | "light" | "polished";
 export type HotkeyMode = "pushToTalk" | "toggle";
 export type DictationLanguage = "auto" | "de" | "en";
 export type ModelKind = "stt" | "llm";
+export type SttProvider = "local" | "groq";
+export type CleanupProvider = "local" | "openrouter" | "instant";
 export type PillStatus =
   | "hidden"
   | "idle"
@@ -43,6 +45,13 @@ export interface OndaConfig {
   showPill: boolean;
   launchAtLogin: boolean;
   theme: "dark" | "light";
+  sttProvider: SttProvider;
+  cleanupProvider: CleanupProvider;
+  openrouterApiKey: string;
+  openrouterModel: string;
+  groqApiKey: string;
+  idleUnloadMinutes: number;
+  streamingEnabled: boolean;
 }
 
 export interface ModelSpec {
@@ -101,6 +110,8 @@ export interface DictationEntry {
   usedAiCleanup: boolean;
   revertedToRaw: boolean;
   isSandbox: boolean;
+  sttProviderLabel?: string;
+  cleanupProviderLabel?: string;
 }
 
 export interface DictionaryTerm {
@@ -129,4 +140,15 @@ export interface AudioLevelPayload {
   rms: number;
   bars: number[];
   elapsedMs: number;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseNotes: string;
+  downloadUrl: string | null;
+  releasePageUrl: string;
+  assetName: string | null;
+  publishedAt: string | null;
 }

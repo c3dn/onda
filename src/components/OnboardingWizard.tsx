@@ -1,20 +1,24 @@
 import { useEffect, useState } from "react";
 import {
-  ArrowRight,
+  AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   Check,
+  Cloud,
   Cpu,
   Download,
   Keyboard,
+  Loader2,
+  Lock,
   Mic,
-  ShieldCheck,
-  Sparkles,
   RefreshCw,
-  AlertTriangle,
+  Sparkles,
+  Zap,
 } from "lucide-react";
 import { ondaApi } from "../lib/tauri";
 import type {
   AudioLevelPayload,
+  CleanupProvider,
   DictationEntry,
   DownloadProgress,
   EngineStatus,
@@ -22,6 +26,7 @@ import type {
   HotkeyMode,
   ModelSpec,
   OndaConfig,
+  SttProvider,
 } from "../types/onda";
 import { LiveWaveform, OndaMark } from "./OndaMark";
 
@@ -35,17 +40,31 @@ interface OnboardingWizardProps {
   onComplete: () => Promise<void>;
 }
 
+type SpeedProfile = "hybrid" | "local" | "ultralight";
+
+const OPENROUTER_MODELS = [
+  { id: "google/gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite · Schnell" },
+  { id: "openai/gpt-4.1-nano", label: "GPT-4.1 Nano · Präzise" },
+  { id: "anthropic/claude-haiku-4.5", label: "Claude Haiku 4.5 · Natürlich" },
+];
+
 const HOTKEY_PRESETS = [
-  { value: "Alt+Space", label: "Alt + Space", hint: "Standard · Schnell erreichbar" },
-  { value: "Ctrl+Shift+Space", label: "Ctrl + Shift + Space", hint: "Konfliktfrei in IDEs & Games" },
+  { value: "Alt+Space", label: "Alt + Space", hint: "Standard, schnell erreichbar" },
+  { value: "Ctrl+Shift+Space", label: "Ctrl + Shift + Space", hint: "Konfliktfrei in IDEs & Spielen" },
   { value: "Alt+Shift+D", label: "Alt + Shift + D", hint: "Einhand-Kombination" },
   { value: "F9", label: "F9", hint: "Dedizierte Einzeltaste" },
 ];
 
-const SANDBOX_PROMPTS = [
-  "Hey, wir treffen uns morgen, ne warte, übermorgen um 14 Uhr wegen dem Onda Release.",
-  "Ähm, kannst du bitte den Pull Request auf GitHub prüfen und mir kurz auf Slack Bescheid geben?",
-];
+const SANDBOX_PROMPT =
+  "Hey, wir treffen uns morgen, ne warte, übermorgen um 14 Uhr wegen dem Onda Release.";
+
+function detectInitialProfile(config: OndaConfig): SpeedProfile {
+  const stt = config.sttProvider ?? "local";
+  const cleanup = config.cleanupProvider ?? (config.enableAiCleanup ? "local" : "instant");
+  if (stt === "groq") return "ultralight";
+  if (cleanup === "openrouter") return "hybrid";
+  return "hybrid";
+}
 
 export function OnboardingWizard({
   hardware,
@@ -57,51 +76,95 @@ export function OnboardingWizard({
   onComplete,
 }: OnboardingWizardProps) {
   const [step, setStep] = useState<number>(0);
-  const [selectedStt, setSelectedStt] = useState<string>(config.selectedSttModel);
-  const [enableCleanup, setEnableCleanup] = useState<boolean>(config.enableAiCleanup);
-  const [selectedLlm, setSelectedLlm] = useState<string>(config.selectedLlmModel);
 
-  const [installing, setInstalling] = useState(false);
-  const [installDone, setInstallDone] = useState(
-    engineStatus.whisperRunning && (!config.enableAiCleanup || engineStatus.llamaRunning),
+  // Step 1: Speed Profile & Credentials
+  const [profile, setProfile] = useState<SpeedProfile>(() => detectInitialProfile(config));
+  const [localCleanupMode, setLocalCleanupMode] = useState<"local" | "instant">(
+    config.cleanupProvider === "instant" ? "instant" : "local",
   );
+  const [selectedStt, setSelectedStt] = useState<string>(
+    config.selectedSttModel || hardware.recommendedSttModel,
+  );
+  const [selectedLlm, setSelectedLlm] = useState<string>(
+    config.selectedLlmModel || hardware.recommendedLlmModel,
+  );
+  const [openrouterKey, setOpenrouterKey] = useState<string>(config.openrouterApiKey ?? "");
+  const [openrouterModel, setOpenrouterModel] = useState<string>(
+    config.openrouterModel || OPENROUTER_MODELS[0].id,
+  );
+  const [groqKey, setGroqKey] = useState<string>(config.groqApiKey ?? "");
+
+  const [testingOr, setTestingOr] = useState(false);
+  const [orTestResult, setOrTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [testingGroq, setTestingGroq] = useState(false);
+  const [groqTestResult, setGroqTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  // Step 2: Setup & Downloads
+  const [installing, setInstalling] = useState(false);
+  const [installDone, setInstallDone] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
   const [downloads, setDownloads] = useState<Record<string, DownloadProgress>>({});
 
+  // Step 3: Mic & Hotkey
   const [mics, setMics] = useState<string[]>([]);
   const [micTesting, setMicTesting] = useState(false);
-  const [audioBars, setAudioBars] = useState<number[]>(Array.from({ length: 18 }, () => 0.12));
+  const [audioBars, setAudioBars] = useState<number[]>(Array.from({ length: 16 }, () => 0.16));
 
+  // Step 4: Live Sandbox
   const [sandboxText, setSandboxText] = useState("");
   const [sandboxEntry, setSandboxEntry] = useState<DictationEntry | null>(null);
   const [isHoldingRecord, setIsHoldingRecord] = useState(false);
+  const [isProcessingSandbox, setIsProcessingSandbox] = useState(false);
 
   const sttModels = models.filter((m) => m.kind === "stt");
   const llmModels = models.filter((m) => m.kind === "llm");
+
+  const resolvedSttProvider: SttProvider = profile === "ultralight" ? "groq" : "local";
+  const resolvedCleanupProvider: CleanupProvider =
+    profile === "hybrid" || profile === "ultralight" ? "openrouter" : localCleanupMode;
+
+  const needsLocalStt = resolvedSttProvider === "local";
+  const needsLocalLlm = resolvedCleanupProvider === "local";
+  const needsNoDownloads = !needsLocalStt && !needsLocalLlm;
+
+  useEffect(() => {
+    const alreadyReady =
+      needsNoDownloads ||
+      ((!needsLocalStt || engineStatus.whisperRunning) &&
+        (!needsLocalLlm || engineStatus.llamaRunning));
+    setInstallDone(alreadyReady);
+  }, [needsNoDownloads, needsLocalStt, needsLocalLlm, engineStatus.whisperRunning, engineStatus.llamaRunning]);
 
   useEffect(() => {
     let unDl: (() => void) | undefined;
     let unAudio: (() => void) | undefined;
     let unDict: (() => void) | undefined;
 
-    ondaApi.onDownloadProgress((p) => {
-      setDownloads((prev) => ({ ...prev, [p.id]: p }));
-    }).then((fn) => {
-      unDl = fn;
-    });
+    ondaApi
+      .onDownloadProgress((p) => {
+        setDownloads((prev) => ({ ...prev, [p.id]: p }));
+      })
+      .then((fn) => {
+        unDl = fn;
+      });
 
-    ondaApi.onAudioLevel((a: AudioLevelPayload) => {
-      setAudioBars(a.bars);
-    }).then((fn) => {
-      unAudio = fn;
-    });
+    ondaApi
+      .onAudioLevel((a: AudioLevelPayload) => {
+        setAudioBars(a.bars);
+      })
+      .then((fn) => {
+        unAudio = fn;
+      });
 
-    ondaApi.onDictationComplete((entry) => {
-      setSandboxEntry(entry);
-      setSandboxText((prev) => (prev ? `${prev}\n${entry.appliedText}` : entry.appliedText));
-    }).then((fn) => {
-      unDict = fn;
-    });
+    ondaApi
+      .onDictationComplete((entry) => {
+        setIsProcessingSandbox(false);
+        setSandboxEntry(entry);
+        setSandboxText((prev) => (prev ? `${prev}\n${entry.appliedText}` : entry.appliedText));
+      })
+      .then((fn) => {
+        unDict = fn;
+      });
 
     return () => {
       unDl?.();
@@ -126,12 +189,77 @@ export function OnboardingWizard({
     };
   }, [step, micTesting]);
 
+  const persistProfileConfig = async () => {
+    const nextConfig: OndaConfig = {
+      ...config,
+      sttProvider: resolvedSttProvider,
+      cleanupProvider: resolvedCleanupProvider,
+      enableAiCleanup: resolvedCleanupProvider !== "instant" || config.cleanupLevel !== "raw",
+      selectedSttModel: selectedStt,
+      selectedLlmModel: selectedLlm,
+      openrouterApiKey: openrouterKey.trim(),
+      openrouterModel,
+      groqApiKey: groqKey.trim(),
+    };
+    await onConfigChange(nextConfig);
+  };
+
+  const handleStepNext = async () => {
+    if (step === 0) {
+      await persistProfileConfig();
+    }
+    setStep((s) => Math.min(3, s + 1));
+  };
+
+  const handleTestOpenRouter = async () => {
+    if (!openrouterKey.trim()) {
+      setOrTestResult({ ok: false, msg: "Bitte zuerst einen API-Key eingeben." });
+      return;
+    }
+    setTestingOr(true);
+    setOrTestResult(null);
+    try {
+      const res = await ondaApi.testProviderConnection(
+        "openrouter",
+        openrouterKey.trim(),
+        openrouterModel,
+      );
+      setOrTestResult({ ok: true, msg: res || "Verbindung erfolgreich" });
+    } catch (err) {
+      setOrTestResult({ ok: false, msg: String(err) });
+    } finally {
+      setTestingOr(false);
+    }
+  };
+
+  const handleTestGroq = async () => {
+    if (!groqKey.trim()) {
+      setGroqTestResult({ ok: false, msg: "Bitte zuerst einen Groq API-Key eingeben." });
+      return;
+    }
+    setTestingGroq(true);
+    setGroqTestResult(null);
+    try {
+      const res = await ondaApi.testProviderConnection("groq", groqKey.trim());
+      setGroqTestResult({ ok: true, msg: res || "Verbindung erfolgreich" });
+    } catch (err) {
+      setGroqTestResult({ ok: false, msg: String(err) });
+    } finally {
+      setTestingGroq(false);
+    }
+  };
+
   const handleInstallAllInOne = async () => {
+    if (needsNoDownloads) {
+      setInstallDone(true);
+      return;
+    }
     setInstalling(true);
     setInstallError(null);
     setDownloads({});
     try {
-      await ondaApi.runAllInOneSetup(selectedStt, enableCleanup ? selectedLlm : null);
+      await persistProfileConfig();
+      await ondaApi.runAllInOneSetup(selectedStt, needsLocalLlm ? selectedLlm : null);
       await onRefreshState();
       setInstallDone(true);
     } catch (err) {
@@ -145,7 +273,7 @@ export function OnboardingWizard({
     if (micTesting) {
       await ondaApi.stopMicTest();
       setMicTesting(false);
-      setAudioBars(Array.from({ length: 18 }, () => 0.12));
+      setAudioBars(Array.from({ length: 16 }, () => 0.16));
     } else {
       try {
         await ondaApi.startMicTest(config.microphoneName);
@@ -166,20 +294,26 @@ export function OnboardingWizard({
 
   const handleSandboxPointerDown = async () => {
     setIsHoldingRecord(true);
-    await ondaApi.startDictation().catch(() => {});
+    setIsProcessingSandbox(false);
+    await ondaApi.startDictation().catch(() => setIsHoldingRecord(false));
   };
 
   const handleSandboxPointerUp = async () => {
     if (!isHoldingRecord) return;
     setIsHoldingRecord(false);
-    await ondaApi.stopDictation().catch(() => {});
+    setIsProcessingSandbox(true);
+    await ondaApi.stopDictation().catch(() => setIsProcessingSandbox(false));
   };
 
   const totalDownloadMb =
-    (sttModels.find((m) => m.id === selectedStt)?.sizeMb ?? 547) +
-    (enableCleanup ? (llmModels.find((m) => m.id === selectedLlm)?.sizeMb ?? 0) : 0);
+    (needsLocalStt ? (sttModels.find((m) => m.id === selectedStt)?.sizeMb ?? 547) : 0) +
+    (needsLocalLlm ? (llmModels.find((m) => m.id === selectedLlm)?.sizeMb ?? 0) : 0);
 
-  const steps = ["Hardware & Modelle", "All-in-One Setup", "Mikrofon & Hotkey", "Live-Sandbox"];
+  const gpuTelemetry = hardware.gpuVramGb
+    ? `${hardware.gpuName} · ${hardware.gpuVramGb} GB`
+    : hardware.summaryBadge;
+
+  const stepLabels = ["Speed-Profil", "Einrichtung", "Mikrofon & Hotkey", "Live-Sandbox"];
 
   return (
     <div
@@ -187,213 +321,478 @@ export function OnboardingWizard({
       style={{ background: "var(--bg-canvas)" }}
     >
       {/* Top Bar */}
-      <header className="max-w-[780px] w-full mx-auto flex items-center justify-between">
+      <header className="max-w-[700px] w-full mx-auto flex items-center justify-between">
         <div className="flex items-center gap-2.5">
-          <OndaMark size={28} />
-          <span className="text-[15px] font-semibold tracking-tight">Onda</span>
-          <span
-            className="text-[11px] font-medium px-2 py-0.5 rounded-full"
-            style={{ background: "var(--bg-surface)", color: "var(--ink-secondary)" }}
-          >
-            100% Lokal
-          </span>
+          <OndaMark size={26} />
+          <span className="text-[14.5px] font-medium tracking-tight">Onda</span>
         </div>
 
-        {/* Calm 4-step cadence indicator */}
-        <div className="flex items-center gap-2">
-          {steps.map((label, idx) => {
+        {/* Calm 4-step progress strip */}
+        <div className="flex items-center gap-2" aria-label="Einrichtungsfortschritt">
+          {stepLabels.map((label, idx) => {
             const active = idx === step;
             const done = idx < step;
             return (
-              <div key={label} className="flex items-center gap-1.5">
-                <span
-                  className="h-1.5 rounded-full transition-all"
-                  style={{
-                    width: active ? "28px" : "10px",
-                    background: active
-                      ? "var(--accent)"
-                      : done
-                        ? "var(--signal-ok)"
-                        : "var(--border-subtle)",
-                  }}
-                />
-              </div>
+              <span
+                key={label}
+                title={label}
+                className="h-1 rounded-full transition-all duration-200"
+                style={{
+                  width: active ? "28px" : "12px",
+                  background: active
+                    ? "var(--ink-primary)"
+                    : done
+                      ? "var(--signal-ok)"
+                      : "var(--border-subtle)",
+                }}
+              />
             );
           })}
-          <span className="ml-2 text-[12px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
-            {step + 1}/4
-          </span>
         </div>
       </header>
 
       {/* Main Stage */}
-      <main className="max-w-[780px] w-full mx-auto my-6 flex-1 flex flex-col justify-center">
-        {/* STEP 0: Hardware & Model Selection */}
+      <main className="max-w-[700px] w-full mx-auto my-8 flex-1 flex flex-col justify-center">
+        {/* STEP 0: Speed-Profil & Hardware */}
         {step === 0 && (
-          <div className="space-y-6">
-            <div className="space-y-2">
+          <div className="space-y-7">
+            <div className="space-y-3">
+              <h1 className="font-editorial text-[42px] leading-[1.06] m-0">
+                Sprich frei. Sofort getippt.
+              </h1>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                <span
+                  className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-[12px]"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-hairline)",
+                    color: "var(--ink-secondary)",
+                  }}
+                >
+                  <span
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ background: "var(--signal-ok)" }}
+                    aria-hidden="true"
+                  />
+                  <Cpu size={12} strokeWidth={1.75} style={{ color: "var(--ink-tertiary)" }} />
+                  <span className="font-mono-num text-[11.5px]">{gpuTelemetry}</span>
+                </span>
+                <span className="text-[13.5px]" style={{ color: "var(--ink-secondary)" }}>
+                  Wähle das Tempo- und Datenschutz-Profil für deine Hardware.
+                </span>
+              </div>
+            </div>
+
+            {/* 3 Flat Hairline-Separated Profiles */}
+            <div className="onda-hairline-t">
+              {/* Profile 1: Hybrid Instant */}
               <div
-                className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[12px] font-medium"
+                className="onda-hairline-b py-4 px-3 -mx-3 rounded-xl transition-colors"
                 style={{
-                  background: "var(--accent-soft)",
-                  color: "var(--accent)",
-                  border: "1px solid var(--accent-ring)",
+                  background: profile === "hybrid" ? "var(--bg-surface)" : "transparent",
                 }}
               >
-                <Cpu size={13} />
-                <span>Erkannt: {hardware.summaryBadge}</span>
-              </div>
-              <h1 className="text-[28px] font-semibold tracking-[-0.025em] leading-tight">
-                Dein lokales Diktier-Studio einrichten.
-              </h1>
-              <p className="text-[14px] leading-relaxed max-w-[600px]" style={{ color: "var(--ink-secondary)" }}>
-                Onda läuft komplett auf deiner Hardware – ohne Cloud, ohne Abo und ohne dass ein einziges
-                Wort deinen Rechner verlässt. Wähle dein Modell-Profil für Deutsch & Englisch.
-              </p>
-            </div>
-
-            {/* STT Model Picker */}
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-semibold uppercase tracking-wider" style={{ color: "var(--ink-tertiary)" }}>
-                  1. Spracherkennung (Whisper.cpp)
-                </span>
-                <span className="text-[12px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
-                  Backend: {hardware.recommendedBackend.toUpperCase()}
-                </span>
-              </div>
-              <div className="grid grid-cols-3 gap-3">
-                {sttModels.map((m) => {
-                  const selected = selectedStt === m.id;
-                  const isRecommended = hardware.recommendedSttModel === m.id;
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => setSelectedStt(m.id)}
-                      className="text-left p-4 rounded-xl transition-all cursor-pointer"
-                      style={{
-                        background: selected ? "var(--bg-surface)" : "var(--bg-elevated)",
-                        border: selected
-                          ? "1px solid var(--accent)"
-                          : "1px solid var(--border-hairline)",
-                        boxShadow: selected ? "0 0 0 3px var(--accent-soft)" : "none",
-                      }}
-                    >
-                      <div className="flex items-center justify-between gap-2 mb-1.5">
-                        <span className="text-[11px] font-medium" style={{ color: isRecommended ? "var(--accent)" : "var(--ink-tertiary)" }}>
-                          {isRecommended ? "★ Empfohlen" : m.tagline}
-                        </span>
-                        <span className="text-[11px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
-                          {m.sizeMb} MB
-                        </span>
-                      </div>
-                      <div className="text-[13.5px] font-semibold mb-1">{m.name}</div>
-                      <p className="text-[12px] leading-snug m-0" style={{ color: "var(--ink-secondary)" }}>
-                        {m.description}
-                      </p>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Optional AI Cleanup Picker */}
-            <div className="onda-card p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <Sparkles size={16} style={{ color: "var(--accent)" }} />
-                  <div>
-                    <div className="text-[13.5px] font-semibold">
-                      KI-Cleanup wie bei Wispr Flow (Qwen3 lokal)
-                    </div>
-                    <div className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                      Entfernt „ähm/äh“, löst Selbstkorrekturen auf und setzt saubere Interpunktion.
-                    </div>
-                  </div>
-                </div>
                 <button
                   type="button"
-                  onClick={() => setEnableCleanup(!enableCleanup)}
-                  className="w-11 h-6 rounded-full p-0.5 transition-colors cursor-pointer border-0"
-                  style={{
-                    background: enableCleanup ? "var(--accent)" : "var(--bg-surface)",
-                  }}
-                  aria-label="KI-Cleanup aktivieren"
+                  onClick={() => setProfile("hybrid")}
+                  className="w-full text-left flex items-start justify-between gap-4 bg-transparent border-0 p-0 cursor-pointer"
                 >
-                  <div
-                    className="w-5 h-5 rounded-full bg-white transition-transform"
-                    style={{
-                      transform: enableCleanup ? "translateX(20px)" : "translateX(0px)",
-                    }}
-                  />
+                  <div className="flex items-start gap-3">
+                    <span
+                      className="mt-0.5 w-4 h-4 rounded-full flex items-center justify-center shrink-0"
+                      style={{
+                        border:
+                          profile === "hybrid"
+                            ? "1.5px solid var(--ink-primary)"
+                            : "1.5px solid var(--border-emphasis)",
+                        background: profile === "hybrid" ? "var(--ink-primary)" : "transparent",
+                      }}
+                    >
+                      {profile === "hybrid" && (
+                        <Check size={10} strokeWidth={2.5} style={{ color: "var(--bg-canvas)" }} />
+                      )}
+                    </span>
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[14px] font-medium" style={{ color: "var(--ink-primary)" }}>
+                          Hybrid Instant
+                        </span>
+                        <span
+                          className="text-[11px] font-medium px-2 py-0.5 rounded-full"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          Empfohlen
+                        </span>
+                      </div>
+                      <p className="text-[13px] m-0 leading-relaxed max-w-[58ch]" style={{ color: "var(--ink-secondary)" }}>
+                        Lokal Whisper Turbo auf deiner GPU kombiniert mit schnellem OpenRouter KI-Cleanup.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0 font-mono-num text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>
+                    <div>~250 ms</div>
+                    <div>kaum VRAM</div>
+                  </div>
                 </button>
+
+                {profile === "hybrid" && (
+                  <div className="mt-4 pl-7 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-[1fr_210px] gap-2.5">
+                      <input
+                        type="password"
+                        value={openrouterKey}
+                        onChange={(e) => {
+                          setOpenrouterKey(e.target.value);
+                          setOrTestResult(null);
+                        }}
+                        placeholder="OpenRouter API-Key (sk-or-v1-…)"
+                        className="onda-input"
+                        autoComplete="off"
+                      />
+                      <select
+                        value={openrouterModel}
+                        onChange={(e) => {
+                          setOpenrouterModel(e.target.value);
+                          setOrTestResult(null);
+                        }}
+                        className="onda-input"
+                        aria-label="OpenRouter Modell"
+                      >
+                        {OPENROUTER_MODELS.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={handleTestOpenRouter}
+                        disabled={testingOr}
+                        className="onda-btn onda-btn-secondary onda-btn-sm"
+                      >
+                        {testingOr ? (
+                          <Loader2 size={13} strokeWidth={1.75} className="animate-spin" />
+                        ) : (
+                          <Zap size={13} strokeWidth={1.75} />
+                        )}
+                        <span>Verbindung testen</span>
+                      </button>
+                      {orTestResult && (
+                        <span
+                          className="text-[12px] flex items-center gap-1.5"
+                          style={{
+                            color: orTestResult.ok ? "var(--signal-ok)" : "var(--signal-live)",
+                          }}
+                        >
+                          {orTestResult.ok ? (
+                            <Check size={13} strokeWidth={1.75} />
+                          ) : (
+                            <AlertTriangle size={13} strokeWidth={1.75} />
+                          )}
+                          <span>{orTestResult.msg}</span>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {enableCleanup && (
-                <div className="grid grid-cols-2 gap-3 pt-1">
-                  {llmModels.map((m) => {
-                    const selected = selectedLlm === m.id;
-                    return (
+              {/* Profile 2: 100 % Lokal */}
+              <div
+                className="onda-hairline-b py-4 px-3 -mx-3 rounded-xl transition-colors"
+                style={{
+                  background: profile === "local" ? "var(--bg-surface)" : "transparent",
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setProfile("local")}
+                  className="w-full text-left flex items-start justify-between gap-4 bg-transparent border-0 p-0 cursor-pointer"
+                >
+                  <div className="flex items-start gap-3">
+                    <span
+                      className="mt-0.5 w-4 h-4 rounded-full flex items-center justify-center shrink-0"
+                      style={{
+                        border:
+                          profile === "local"
+                            ? "1.5px solid var(--ink-primary)"
+                            : "1.5px solid var(--border-emphasis)",
+                        background: profile === "local" ? "var(--ink-primary)" : "transparent",
+                      }}
+                    >
+                      {profile === "local" && (
+                        <Check size={10} strokeWidth={2.5} style={{ color: "var(--bg-canvas)" }} />
+                      )}
+                    </span>
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[14px] font-medium" style={{ color: "var(--ink-primary)" }}>
+                          100 % Lokal
+                        </span>
+                        <span
+                          className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full"
+                          style={{ background: "var(--bg-raised)", color: "var(--ink-secondary)" }}
+                        >
+                          <Lock size={10} strokeWidth={1.75} />
+                          Zero-Cloud
+                        </span>
+                      </div>
+                      <p className="text-[13px] m-0 leading-relaxed max-w-[58ch]" style={{ color: "var(--ink-secondary)" }}>
+                        Lokal Whisper Turbo mit Qwen3 KI-Cleanup oder 0-ms Rust-Instant-Bereinigung. Kein einziges Wort verlässt deinen Rechner.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0 font-mono-num text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>
+                    <div>{localCleanupMode === "instant" ? "~160 ms" : "~450 ms"}</div>
+                    <div>Offline</div>
+                  </div>
+                </button>
+
+                {profile === "local" && (
+                  <div className="mt-3.5 pl-7 flex flex-wrap items-center gap-2">
+                    <div
+                      className="inline-flex p-0.5 rounded-full"
+                      style={{
+                        background: "var(--bg-well)",
+                        border: "1px solid var(--border-hairline)",
+                      }}
+                    >
                       <button
-                        key={m.id}
                         type="button"
-                        onClick={() => setSelectedLlm(m.id)}
-                        className="text-left p-3 rounded-lg transition-all cursor-pointer"
+                        onClick={() => setLocalCleanupMode("local")}
+                        className="px-3 h-7 rounded-full text-[12px] font-medium border-0 cursor-pointer transition-colors"
                         style={{
-                          background: selected ? "var(--bg-surface)" : "var(--bg-well)",
-                          border: selected
-                            ? "1px solid var(--accent)"
-                            : "1px solid var(--border-hairline)",
+                          background: localCleanupMode === "local" ? "var(--bg-raised)" : "transparent",
+                          color:
+                            localCleanupMode === "local"
+                              ? "var(--ink-primary)"
+                              : "var(--ink-tertiary)",
                         }}
                       >
-                        <div className="flex items-center justify-between mb-0.5">
-                          <span className="text-[13px] font-semibold">{m.name}</span>
-                          <span className="text-[11px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
-                            {(m.sizeMb / 1024).toFixed(1)} GB
-                          </span>
-                        </div>
-                        <div className="text-[11.5px]" style={{ color: "var(--ink-secondary)" }}>
-                          {m.tagline} · ab {m.minVramGb} GB VRAM/RAM
-                        </div>
+                        Qwen3 KI-Cleanup
                       </button>
-                    );
-                  })}
-                </div>
-              )}
+                      <button
+                        type="button"
+                        onClick={() => setLocalCleanupMode("instant")}
+                        className="px-3 h-7 rounded-full text-[12px] font-medium border-0 cursor-pointer transition-colors"
+                        style={{
+                          background: localCleanupMode === "instant" ? "var(--bg-raised)" : "transparent",
+                          color:
+                            localCleanupMode === "instant"
+                              ? "var(--ink-primary)"
+                              : "var(--ink-tertiary)",
+                        }}
+                      >
+                        Rust Instant (0 ms)
+                      </button>
+                    </div>
+                    {sttModels.length > 0 && (
+                      <select
+                        value={selectedStt}
+                        onChange={(e) => setSelectedStt(e.target.value)}
+                        className="onda-input"
+                        style={{ width: "auto", padding: "5px 10px", fontSize: "12px" }}
+                        aria-label="Whisper Modell"
+                      >
+                        {sttModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({m.sizeMb} MB)
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {localCleanupMode === "local" && llmModels.length > 0 && (
+                      <select
+                        value={selectedLlm}
+                        onChange={(e) => setSelectedLlm(e.target.value)}
+                        className="onda-input"
+                        style={{ width: "auto", padding: "5px 10px", fontSize: "12px" }}
+                        aria-label="Qwen3 Modell"
+                      >
+                        {llmModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({(m.sizeMb / 1024).toFixed(1)} GB)
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Profile 3: Ultra-Light */}
+              <div
+                className="onda-hairline-b py-4 px-3 -mx-3 rounded-xl transition-colors"
+                style={{
+                  background: profile === "ultralight" ? "var(--bg-surface)" : "transparent",
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setProfile("ultralight")}
+                  className="w-full text-left flex items-start justify-between gap-4 bg-transparent border-0 p-0 cursor-pointer"
+                >
+                  <div className="flex items-start gap-3">
+                    <span
+                      className="mt-0.5 w-4 h-4 rounded-full flex items-center justify-center shrink-0"
+                      style={{
+                        border:
+                          profile === "ultralight"
+                            ? "1.5px solid var(--ink-primary)"
+                            : "1.5px solid var(--border-emphasis)",
+                        background:
+                          profile === "ultralight" ? "var(--ink-primary)" : "transparent",
+                      }}
+                    >
+                      {profile === "ultralight" && (
+                        <Check size={10} strokeWidth={2.5} style={{ color: "var(--bg-canvas)" }} />
+                      )}
+                    </span>
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[14px] font-medium" style={{ color: "var(--ink-primary)" }}>
+                          Ultra-Light
+                        </span>
+                        <span
+                          className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full"
+                          style={{ background: "var(--bg-raised)", color: "var(--ink-secondary)" }}
+                        >
+                          <Cloud size={10} strokeWidth={1.75} />
+                          Ideal beim Gaming
+                        </span>
+                      </div>
+                      <p className="text-[13px] m-0 leading-relaxed max-w-[58ch]" style={{ color: "var(--ink-secondary)" }}>
+                        Groq Whisper Turbo + OpenRouter. Läuft komplett ohne GPU-Last und ohne lokale Modelldateien.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0 font-mono-num text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>
+                    <div>0 MB VRAM</div>
+                    <div>0 % GPU</div>
+                  </div>
+                </button>
+
+                {profile === "ultralight" && (
+                  <div className="mt-4 pl-7 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <input
+                        type="password"
+                        value={groqKey}
+                        onChange={(e) => {
+                          setGroqKey(e.target.value);
+                          setGroqTestResult(null);
+                        }}
+                        placeholder="Groq API-Key (gsk_…)"
+                        className="onda-input"
+                        autoComplete="off"
+                      />
+                      <input
+                        type="password"
+                        value={openrouterKey}
+                        onChange={(e) => {
+                          setOpenrouterKey(e.target.value);
+                          setOrTestResult(null);
+                        }}
+                        placeholder="OpenRouter API-Key (sk-or-v1-…)"
+                        className="onda-input"
+                        autoComplete="off"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={handleTestGroq}
+                        disabled={testingGroq}
+                        className="onda-btn onda-btn-secondary onda-btn-sm"
+                      >
+                        {testingGroq ? (
+                          <Loader2 size={13} strokeWidth={1.75} className="animate-spin" />
+                        ) : (
+                          <Zap size={13} strokeWidth={1.75} />
+                        )}
+                        <span>Groq testen</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleTestOpenRouter}
+                        disabled={testingOr}
+                        className="onda-btn onda-btn-secondary onda-btn-sm"
+                      >
+                        {testingOr ? (
+                          <Loader2 size={13} strokeWidth={1.75} className="animate-spin" />
+                        ) : (
+                          <Zap size={13} strokeWidth={1.75} />
+                        )}
+                        <span>OpenRouter testen</span>
+                      </button>
+                      {groqTestResult && (
+                        <span
+                          className="text-[12px]"
+                          style={{
+                            color: groqTestResult.ok ? "var(--signal-ok)" : "var(--signal-live)",
+                          }}
+                        >
+                          Groq: {groqTestResult.msg}
+                        </span>
+                      )}
+                      {orTestResult && (
+                        <span
+                          className="text-[12px]"
+                          style={{
+                            color: orTestResult.ok ? "var(--signal-ok)" : "var(--signal-live)",
+                          }}
+                        >
+                          OpenRouter: {orTestResult.msg}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}
 
-        {/* STEP 1: All-in-One Download & Engine Boot */}
+        {/* STEP 1: Einrichtung / Downloads */}
         {step === 1 && (
-          <div className="space-y-6">
-            <div className="space-y-2">
-              <h1 className="text-[26px] font-semibold tracking-[-0.025em]">
-                All-in-One Engine & Modelle laden
+          <div className="space-y-7">
+            <div className="space-y-2.5">
+              <h1 className="font-editorial text-[40px] leading-[1.08] m-0">
+                {needsNoDownloads ? "Sofort startklar." : "Engine bereitstellen."}
               </h1>
-              <p className="text-[14px]" style={{ color: "var(--ink-secondary)" }}>
-                Onda richtet automatisch die optimierte Engine für{" "}
-                <strong style={{ color: "var(--ink-primary)" }}>{hardware.gpuName}</strong> und deine
-                Modelle (~{(totalDownloadMb / 1024).toFixed(2)} GB) ein. Kein Python, kein Ollama, kein Terminal.
+              <p className="text-[14px] leading-relaxed max-w-[62ch] m-0" style={{ color: "var(--ink-secondary)" }}>
+                {needsNoDownloads
+                  ? "Im Ultra-Light-Profil laufen Spracherkennung und Bereinigung direkt über Groq und OpenRouter. Lokale Downloads werden übersprungen."
+                  : `Onda lädt die optimierte Engine für ${hardware.gpuName} sowie deine gewählten Gewichte (${(totalDownloadMb / 1024).toFixed(2)} GB).`}
               </p>
             </div>
 
-            <div className="onda-card p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="text-[14px] font-semibold">Lokaler Stack</div>
-                  <div className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                    whisper-server ({hardware.recommendedBackend.toUpperCase()})
-                    {enableCleanup ? " + llama-server (Qwen3)" : ""}
+            <div className="onda-hairline-t onda-hairline-b py-5 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="text-[14px] font-medium">
+                    {needsNoDownloads
+                      ? "Cloud-Pipeline (Groq + OpenRouter)"
+                      : needsLocalLlm
+                        ? "Lokaler Stack (Whisper + Qwen3)"
+                        : "Lokaler Whisper-Server"}
+                  </div>
+                  <div className="text-[12.5px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
+                    {needsNoDownloads
+                      ? "0 MB Download · 0 MB VRAM"
+                      : `${hardware.recommendedBackend.toUpperCase()} · ${selectedStt}${needsLocalLlm ? ` + ${selectedLlm}` : ""}`}
                   </div>
                 </div>
+
                 {installDone ? (
                   <span
-                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[12px] font-medium"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-medium"
                     style={{ background: "var(--signal-ok-soft)", color: "var(--signal-ok)" }}
                   >
-                    <Check size={14} /> Bereit & Aktiv
+                    <Check size={14} strokeWidth={1.75} />
+                    <span>Bereit & Aktiv</span>
                   </span>
                 ) : (
                   <button
@@ -404,35 +803,36 @@ export function OnboardingWizard({
                   >
                     {installing ? (
                       <>
-                        <RefreshCw size={14} className="animate-spin" /> Installiert…
+                        <RefreshCw size={14} strokeWidth={1.75} className="animate-spin" />
+                        <span>Wird eingerichtet…</span>
                       </>
                     ) : (
                       <>
-                        <Download size={14} /> Jetzt automatisch einrichten
+                        <Download size={14} strokeWidth={1.75} />
+                        <span>Jetzt einrichten</span>
                       </>
                     )}
                   </button>
                 )}
               </div>
 
-              {/* Active Download Bars */}
               {Object.values(downloads).length > 0 && (
-                <div className="space-y-3 pt-2 border-t" style={{ borderColor: "var(--border-hairline)" }}>
+                <div className="space-y-3.5 pt-4 onda-hairline-t">
                   {Object.values(downloads).map((dl) => (
                     <div key={dl.id} className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[12px]">
-                        <span className="font-medium">{dl.label}</span>
-                        <span className="font-mono-num" style={{ color: "var(--ink-secondary)" }}>
+                      <div className="flex items-center justify-between text-[12.5px]">
+                        <span>{dl.label}</span>
+                        <span className="font-mono-num text-[12px]" style={{ color: "var(--ink-secondary)" }}>
                           {dl.status === "done"
                             ? "Fertig"
                             : dl.status === "extracting"
                               ? "Entpackt…"
-                              : `${dl.percent.toFixed(0)}% · ${dl.speedMbS.toFixed(1)} MB/s`}
+                              : `${dl.percent.toFixed(0)} % · ${dl.speedMbS.toFixed(1)} MB/s`}
                         </span>
                       </div>
                       <div
-                        className="h-1.5 w-full rounded-full overflow-hidden"
-                        style={{ background: "var(--bg-well)" }}
+                        className="h-1 w-full rounded-full overflow-hidden"
+                        style={{ background: "var(--bg-raised)" }}
                       >
                         <div
                           className="h-full rounded-full transition-all duration-150"
@@ -449,123 +849,126 @@ export function OnboardingWizard({
 
               {installError && (
                 <div
-                  className="p-3 rounded-lg text-[12.5px] flex items-start gap-2.5"
+                  className="p-3.5 rounded-xl text-[12.5px] flex items-start gap-2.5"
                   style={{
                     background: "var(--signal-live-soft)",
-                    color: "#FCA5A5",
-                    border: "1px solid rgba(240,93,78,0.3)",
+                    color: "var(--ink-primary)",
+                    border: "1px solid rgba(240, 100, 88, 0.35)",
                   }}
                 >
-                  <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+                  <AlertTriangle
+                    size={15}
+                    strokeWidth={1.75}
+                    className="shrink-0 mt-0.5"
+                    style={{ color: "var(--signal-live)" }}
+                  />
                   <div>
-                    <div className="font-medium">Hinweis bei der Einrichtung</div>
-                    <div className="opacity-90 mt-0.5">{installError}</div>
+                    <div className="font-medium">Einrichtung unterbrochen</div>
+                    <div className="mt-0.5" style={{ color: "var(--ink-secondary)" }}>
+                      {installError}
+                    </div>
                   </div>
                 </div>
               )}
-
-              <div className="flex items-center gap-2 text-[12px] pt-1" style={{ color: "var(--ink-tertiary)" }}>
-                <ShieldCheck size={14} style={{ color: "var(--signal-ok)" }} />
-                <span>Offizielle GGUF-Gewichte direkt von Hugging Face · 100 % offline nutzbar nach dem Download.</span>
-              </div>
             </div>
           </div>
         )}
 
-        {/* STEP 2: Microphone & Hotkey */}
+        {/* STEP 2: Mikrofon & Hotkey */}
         {step === 2 && (
-          <div className="space-y-6">
+          <div className="space-y-7">
             <div className="space-y-2">
-              <h1 className="text-[26px] font-semibold tracking-[-0.025em]">
-                Mikrofon & Diktier-Hotkey
+              <h1 className="font-editorial text-[40px] leading-[1.08] m-0">
+                Mikrofon & Hotkey.
               </h1>
-              <p className="text-[14px]" style={{ color: "var(--ink-secondary)" }}>
-                Prüfe kurz dein Mikrofon und wähle, mit welcher Taste du überall auf deinem System diktierst.
+              <p className="text-[14px] m-0 max-w-[60ch]" style={{ color: "var(--ink-secondary)" }}>
+                Prüfe kurz dein Eingabegerät und wähle die Tastenkombination, mit der du in jeder App diktierst.
               </p>
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
-              {/* Microphone Card */}
-              <div className="onda-card p-5 space-y-4">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-[14px] font-semibold">
-                    <Mic size={16} style={{ color: "var(--accent)" }} />
+            <div className="onda-hairline-t">
+              {/* Microphone Row */}
+              <div className="onda-hairline-b py-5 space-y-3.5">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-2 text-[14px] font-medium">
+                    <Mic size={15} strokeWidth={1.75} style={{ color: "var(--ink-secondary)" }} />
                     <span>Eingabegerät</span>
                   </div>
                   <button
                     type="button"
                     onClick={toggleMicTest}
-                    className={`onda-btn ${micTesting ? "onda-btn-primary" : "onda-btn-secondary"}`}
-                    style={{ height: "30px", fontSize: "12px", padding: "0 11px" }}
+                    className={`onda-btn onda-btn-sm ${micTesting ? "onda-btn-primary" : "onda-btn-secondary"}`}
                   >
                     {micTesting ? "Test stoppen" : "Pegel testen"}
                   </button>
                 </div>
 
-                <select
-                  value={config.microphoneName ?? ""}
-                  onChange={(e) =>
-                    onConfigChange({
-                      ...config,
-                      microphoneName: e.target.value || null,
-                    })
-                  }
-                  className="onda-input"
-                >
-                  <option value="">System-Standardmikrofon</option>
-                  {mics.map((name) => (
-                    <option key={name} value={name}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
+                <div className="grid grid-cols-1 sm:grid-cols-[1fr_220px] gap-3 items-center">
+                  <select
+                    value={config.microphoneName ?? ""}
+                    onChange={(e) =>
+                      onConfigChange({
+                        ...config,
+                        microphoneName: e.target.value || null,
+                      })
+                    }
+                    className="onda-input"
+                  >
+                    <option value="">System-Standardmikrofon</option>
+                    {mics.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
 
-                <div
-                  className="h-14 rounded-xl flex items-center justify-center px-4"
-                  style={{ background: "var(--bg-well)", border: "1px solid var(--border-hairline)" }}
-                >
-                  <LiveWaveform
-                    bars={audioBars}
-                    mode={micTesting ? "listening" : "idle"}
-                    height={30}
-                  />
+                  <div className="onda-well h-10 flex items-center justify-center px-3">
+                    <LiveWaveform
+                      bars={audioBars}
+                      mode={micTesting ? "listening" : "idle"}
+                      height={22}
+                      barCount={16}
+                    />
+                  </div>
                 </div>
               </div>
 
-              {/* Hotkey Card */}
-              <div className="onda-card p-5 space-y-4">
-                <div className="flex items-center gap-2 text-[14px] font-semibold">
-                  <Keyboard size={16} style={{ color: "var(--accent)" }} />
-                  <span>Globaler Hotkey</span>
+              {/* Hotkey Row */}
+              <div className="onda-hairline-b py-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-[14px] font-medium">
+                    <Keyboard size={15} strokeWidth={1.75} style={{ color: "var(--ink-secondary)" }} />
+                    <span>Globaler Hotkey</span>
+                  </div>
+
+                  <div
+                    className="inline-flex p-0.5 rounded-full"
+                    style={{
+                      background: "var(--bg-well)",
+                      border: "1px solid var(--border-hairline)",
+                    }}
+                  >
+                    {(["pushToTalk", "toggle"] as HotkeyMode[]).map((mode) => {
+                      const active = config.hotkeyMode === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => updateHotkey(config.hotkey, mode)}
+                          className="px-3 h-7 rounded-full text-[12px] font-medium border-0 cursor-pointer transition-colors"
+                          style={{
+                            background: active ? "var(--bg-raised)" : "transparent",
+                            color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                          }}
+                        >
+                          {mode === "pushToTalk" ? "Push-to-Talk" : "Toggle"}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2">
-                  {(["pushToTalk", "toggle"] as HotkeyMode[]).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => updateHotkey(config.hotkey, mode)}
-                      className="p-2.5 rounded-lg text-left cursor-pointer transition-all"
-                      style={{
-                        background:
-                          config.hotkeyMode === mode ? "var(--bg-surface)" : "var(--bg-well)",
-                        border:
-                          config.hotkeyMode === mode
-                            ? "1px solid var(--accent)"
-                            : "1px solid var(--border-hairline)",
-                      }}
-                    >
-                      <div className="text-[12.5px] font-semibold">
-                        {mode === "pushToTalk" ? "Push-to-Talk" : "Ein/Aus-Toggle"}
-                      </div>
-                      <div className="text-[11px]" style={{ color: "var(--ink-tertiary)" }}>
-                        {mode === "pushToTalk" ? "Halten zum Sprechen" : "1× drücken = Start"}
-                      </div>
-                    </button>
-                  ))}
-                </div>
-
-                <div className="space-y-1.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {HOTKEY_PRESETS.map((preset) => {
                     const active = config.hotkey === preset.value;
                     return (
@@ -573,15 +976,15 @@ export function OnboardingWizard({
                         key={preset.value}
                         type="button"
                         onClick={() => updateHotkey(preset.value)}
-                        className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left cursor-pointer transition-colors"
+                        className="flex items-center justify-between px-3.5 py-2.5 rounded-xl text-left cursor-pointer transition-colors"
                         style={{
-                          background: active ? "var(--accent-soft)" : "transparent",
+                          background: active ? "var(--bg-surface)" : "transparent",
                           border: active
-                            ? "1px solid var(--accent-ring)"
-                            : "1px solid transparent",
+                            ? "1px solid var(--border-emphasis)"
+                            : "1px solid var(--border-hairline)",
                         }}
                       >
-                        <span className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+                        <span className="text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
                           {preset.hint}
                         </span>
                         <span className="onda-kbd">{preset.label}</span>
@@ -593,81 +996,113 @@ export function OnboardingWizard({
             </div>
 
             {hardware.os === "macos" && (
-              <div
-                className="p-3.5 rounded-xl text-[12.5px] flex items-center justify-between"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-hairline)",
-                  color: "var(--ink-secondary)",
-                }}
-              >
-                <span>
-                  <strong style={{ color: "var(--ink-primary)" }}>macOS Bedienungshilfen:</strong>{" "}
-                  Erlaube Onda unter <em>Systemeinstellungen → Datenschutz → Bedienungshilfen</em>, damit Text
-                  automatisch in aktive Apps eingefügt wird.
-                </span>
-              </div>
+              <p className="text-[12.5px] m-0 leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
+                <strong style={{ color: "var(--ink-primary)" }}>macOS Bedienungshilfen:</strong>{" "}
+                Erlaube Onda unter <em>Systemeinstellungen / Datenschutz / Bedienungshilfen</em>, damit Text direkt in aktive Apps eingefügt wird.
+              </p>
             )}
           </div>
         )}
 
-        {/* STEP 3: Interactive Wispr-Flow Sandbox */}
+        {/* STEP 3: Live-Sandbox */}
         {step === 3 && (
-          <div className="space-y-5">
-            <div className="space-y-1.5">
-              <h1 className="text-[26px] font-semibold tracking-[-0.025em]">
-                Probier es direkt aus.
+          <div className="space-y-6">
+            <div className="space-y-2.5">
+              <h1 className="font-editorial text-[40px] leading-[1.08] m-0">
+                Probier deinen ersten Satz.
               </h1>
-              <p className="text-[14px]" style={{ color: "var(--ink-secondary)" }}>
-                Halte <span className="onda-kbd mx-1">{config.hotkey}</span> (oder den Button unten) und
-                sprich einen Beispielsatz – inkl. „ähm“ oder Selbstkorrektur.
+              <p className="text-[14px] leading-relaxed max-w-[64ch] m-0" style={{ color: "var(--ink-secondary)" }}>
+                Halte <span className="onda-kbd mx-1">{config.hotkey}</span> oder den Button unten und lies zum Beispiel laut vor:
+                <span className="block mt-1.5 italic" style={{ color: "var(--ink-primary)" }}>
+                  „{SANDBOX_PROMPT}“
+                </span>
               </p>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              {SANDBOX_PROMPTS.map((sample, i) => (
-                <div
-                  key={i}
-                  className="p-3.5 rounded-xl text-[12.5px] leading-relaxed"
-                  style={{
-                    background: "var(--bg-elevated)",
-                    border: "1px solid var(--border-hairline)",
-                    color: "var(--ink-secondary)",
-                  }}
-                >
-                  <div className="text-[10.5px] font-semibold uppercase tracking-wider mb-1" style={{ color: "var(--accent)" }}>
-                    Beispiel {i + 1}
-                  </div>
-                  „{sample}“
-                </div>
-              ))}
-            </div>
-
-            <div className="onda-card p-5 space-y-4">
+            {/* Flat Recessed Obsidian Well — NO nested cards */}
+            <div className="onda-well p-5 space-y-4">
               <textarea
                 value={sandboxText}
                 onChange={(e) => setSandboxText(e.target.value)}
                 rows={4}
                 placeholder="Dein bereinigtes Diktat erscheint hier…"
-                className="onda-input selectable resize-none text-[14px] leading-relaxed"
+                className="w-full bg-transparent border-0 outline-none resize-none selectable text-[14.5px] leading-[1.55]"
+                style={{ color: "var(--ink-primary)" }}
               />
 
-              <div className="flex items-center justify-between gap-4">
-                <button
-                  type="button"
-                  onPointerDown={handleSandboxPointerDown}
-                  onPointerUp={handleSandboxPointerUp}
-                  onPointerLeave={handleSandboxPointerUp}
-                  className={`onda-btn ${isHoldingRecord ? "onda-btn-primary" : "onda-btn-secondary"}`}
-                >
-                  <Mic size={15} />
-                  <span>{isHoldingRecord ? "Sprich jetzt… (Loslassen zum Beenden)" : "Gedrückt halten & testen"}</span>
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-3.5 onda-hairline-t">
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onPointerDown={handleSandboxPointerDown}
+                    onPointerUp={handleSandboxPointerUp}
+                    onPointerLeave={handleSandboxPointerUp}
+                    className={`onda-btn ${isHoldingRecord ? "onda-btn-primary" : "onda-btn-secondary"}`}
+                  >
+                    <Mic size={14} strokeWidth={1.75} />
+                    <span>
+                      {isHoldingRecord
+                        ? "Sprich jetzt… (Loslassen)"
+                        : "Gedrückt halten & sprechen"}
+                    </span>
+                  </button>
+
+                  {/* Live Pill Preview */}
+                  <div
+                    className="h-[34px] px-3 rounded-full inline-flex items-center gap-2.5"
+                    style={{
+                      background: "rgba(16, 16, 20, 0.96)",
+                      border: isHoldingRecord
+                        ? "1px solid rgba(240, 100, 88, 0.72)"
+                        : isProcessingSandbox
+                          ? "1px solid rgba(232, 164, 88, 0.62)"
+                          : sandboxEntry
+                            ? "1px solid rgba(90, 200, 144, 0.55)"
+                            : "1px solid var(--border-subtle)",
+                    }}
+                    aria-label="Live-Pill-Vorschau"
+                  >
+                    {isHoldingRecord ? (
+                      <>
+                        <span
+                          className="w-2 h-2 rounded-full live-dot-pulse"
+                          style={{ background: "var(--signal-live)" }}
+                        />
+                        <LiveWaveform bars={audioBars} mode="listening" height={16} barCount={12} />
+                      </>
+                    ) : isProcessingSandbox ? (
+                      <>
+                        <Sparkles size={12} strokeWidth={1.75} style={{ color: "var(--accent)" }} />
+                        <span className="text-[11.5px] text-[#F5F4F0]">Verarbeite…</span>
+                      </>
+                    ) : sandboxEntry ? (
+                      <>
+                        <Check size={12} strokeWidth={1.75} style={{ color: "var(--signal-ok)" }} />
+                        <span className="font-mono-num text-[11px] text-[#AAA8A2]">
+                          {sandboxEntry.totalMs} ms
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span
+                          className="w-1.5 h-1.5 rounded-full"
+                          style={{ background: "var(--ink-tertiary)" }}
+                        />
+                        <span className="text-[11.5px] text-[#7D7B76]">Pill bereit</span>
+                      </>
+                    )}
+                  </div>
+                </div>
 
                 {sandboxEntry && (
-                  <div className="flex items-center gap-3 text-[12px] font-mono-num" style={{ color: "var(--ink-secondary)" }}>
+                  <div
+                    className="flex items-center gap-2.5 text-[12px] font-mono-num"
+                    style={{ color: "var(--ink-secondary)" }}
+                  >
                     <span>STT {sandboxEntry.sttMs} ms</span>
-                    {sandboxEntry.usedAiCleanup && <span>· Cleanup {sandboxEntry.llmMs} ms</span>}
+                    {sandboxEntry.usedAiCleanup && (
+                      <span>· Cleanup {sandboxEntry.llmMs} ms</span>
+                    )}
                     <span style={{ color: "var(--signal-ok)" }}>
                       · Gesamt {sandboxEntry.totalMs} ms
                     </span>
@@ -675,24 +1110,23 @@ export function OnboardingWizard({
                 )}
               </div>
 
-              {sandboxEntry && sandboxEntry.usedAiCleanup && sandboxEntry.rawText !== sandboxEntry.cleanedText && (
-                <div
-                  className="p-3 rounded-lg text-[12px] space-y-1"
-                  style={{ background: "var(--bg-well)", border: "1px solid var(--border-hairline)" }}
-                >
-                  <div style={{ color: "var(--ink-tertiary)" }}>Rohtranskript (vor KI-Cleanup):</div>
-                  <div className="selectable" style={{ color: "var(--ink-secondary)" }}>
-                    {sandboxEntry.rawText}
+              {sandboxEntry &&
+                sandboxEntry.usedAiCleanup &&
+                sandboxEntry.rawText !== sandboxEntry.cleanedText && (
+                  <div className="pt-3.5 onda-hairline-t space-y-1 text-[12.5px]">
+                    <div style={{ color: "var(--ink-tertiary)" }}>Rohtranskript</div>
+                    <div className="selectable leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
+                      {sandboxEntry.rawText}
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
             </div>
           </div>
         )}
       </main>
 
       {/* Footer Navigation */}
-      <footer className="max-w-[780px] w-full mx-auto flex items-center justify-between pt-4 border-t" style={{ borderColor: "var(--border-hairline)" }}>
+      <footer className="max-w-[700px] w-full mx-auto flex items-center justify-between pt-4 onda-hairline-t">
         <div>
           {step > 0 ? (
             <button
@@ -700,7 +1134,8 @@ export function OnboardingWizard({
               onClick={() => setStep(step - 1)}
               className="onda-btn onda-btn-ghost"
             >
-              <ArrowLeft size={14} /> Zurück
+              <ArrowLeft size={14} strokeWidth={1.75} />
+              <span>Zurück</span>
             </button>
           ) : (
             <button
@@ -713,21 +1148,21 @@ export function OnboardingWizard({
           )}
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div>
           {step < 3 ? (
             <button
               type="button"
-              onClick={() => setStep(step + 1)}
+              onClick={handleStepNext}
               disabled={installing}
               className="onda-btn onda-btn-primary"
             >
               <span>Weiter</span>
-              <ArrowRight size={14} />
+              <ArrowRight size={14} strokeWidth={1.75} />
             </button>
           ) : (
             <button type="button" onClick={onComplete} className="onda-btn onda-btn-primary">
               <span>Onda starten</span>
-              <Check size={14} />
+              <Check size={14} strokeWidth={1.75} />
             </button>
           )}
         </div>

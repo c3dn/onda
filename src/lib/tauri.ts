@@ -11,6 +11,7 @@ import type {
   OndaConfig,
   PillPayload,
   SnippetItem,
+  UpdateInfo,
 } from "../types/onda";
 
 export const isTauri = (): boolean =>
@@ -20,6 +21,16 @@ export const ondaApi = {
   getHardwareInfo: () => invoke<HardwareInfo>("get_hardware_info"),
   getConfig: () => invoke<OndaConfig>("get_config"),
   updateConfig: (config: OndaConfig) => invoke<OndaConfig>("update_config", { config }),
+  testProviderConnection: (
+    provider: "openrouter" | "groq",
+    apiKey: string,
+    model?: string,
+  ): Promise<string> =>
+    invoke<string>("test_provider_connection", {
+      provider,
+      apiKey,
+      model: model ?? null,
+    }),
   listModels: () => invoke<ModelSpec[]>("list_available_models"),
   downloadModel: (modelId: string) => invoke<ModelSpec[]>("download_model_by_id", { modelId }),
   removeModel: (modelId: string) => invoke<ModelSpec[]>("remove_model_by_id", { modelId }),
@@ -47,6 +58,9 @@ export const ondaApi = {
   addSnippet: (trigger: string, replacement: string) =>
     invoke<SnippetItem>("add_snippet", { trigger, replacement }),
   deleteSnippet: (id: string) => invoke<void>("delete_snippet", { id }),
+  checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
+  installOnlineUpdate: (downloadUrl: string, assetName: string) =>
+    invoke<void>("install_online_update", { downloadUrl, assetName }),
 
   onDownloadProgress: (cb: (p: DownloadProgress) => void): Promise<UnlistenFn> =>
     listen<DownloadProgress>("onda://download-progress", (e) => cb(e.payload)),

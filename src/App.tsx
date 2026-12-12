@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { HubApp } from "./components/HubApp";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { OndaMark } from "./components/OndaMark";
@@ -12,6 +13,7 @@ import type {
   ModelSpec,
   OndaConfig,
   SnippetItem,
+  UpdateInfo,
 } from "./types/onda";
 
 export function App() {
@@ -26,6 +28,10 @@ export function App() {
   const [microphones, setMicrophones] = useState<string[]>([]);
   const [downloads, setDownloads] = useState<Record<string, DownloadProgress>>({});
   const [forceOnboarding, setForceOnboarding] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   const refreshAll = useCallback(async () => {
     const [hw, cfg, mod, eng, hist, dict, snip, mics] = await Promise.all([
@@ -53,6 +59,12 @@ export function App() {
     refreshAll()
       .catch(console.error)
       .finally(() => setLoading(false));
+
+    // Silently check for app updates once on startup (ignore offline/network errors)
+    ondaApi
+      .checkForUpdates()
+      .then(setUpdateInfo)
+      .catch(() => {});
 
     let unDl: (() => void) | undefined;
     let unEng: (() => void) | undefined;
@@ -100,6 +112,41 @@ export function App() {
     await refreshAll();
   };
 
+  const handleCheckForUpdates = useCallback(async () => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const info = await ondaApi.checkForUpdates();
+      setUpdateInfo(info);
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!updateInfo) return;
+    if (updateInfo.downloadUrl && updateInfo.assetName) {
+      setInstallingUpdate(true);
+      setUpdateError(null);
+      try {
+        await ondaApi.installOnlineUpdate(updateInfo.downloadUrl, updateInfo.assetName);
+      } catch (err) {
+        setUpdateError(String(err));
+      } finally {
+        setInstallingUpdate(false);
+      }
+      return;
+    }
+
+    if (updateInfo.releasePageUrl) {
+      await openUrl(updateInfo.releasePageUrl).catch(() => {
+        window.open(updateInfo.releasePageUrl, "_blank", "noopener,noreferrer");
+      });
+    }
+  }, [updateInfo]);
+
   if (loading || !hardware || !config || !engineStatus) {
     return (
       <div
@@ -142,6 +189,12 @@ export function App() {
       onConfigChange={handleConfigChange}
       onRefreshAll={refreshAll}
       onOpenOnboarding={() => setForceOnboarding(true)}
+      updateInfo={updateInfo}
+      checkingUpdate={checkingUpdate}
+      installingUpdate={installingUpdate}
+      updateError={updateError}
+      onCheckForUpdates={handleCheckForUpdates}
+      onInstallUpdate={handleInstallUpdate}
     />
   );
 }
