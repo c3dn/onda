@@ -199,9 +199,69 @@ fn handle_hotkey_event(
     }
 }
 
+fn resolve_app_data_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return std::path::PathBuf::from(appdata).join("dev.c3dn.onda");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("dev.c3dn.onda");
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            return std::path::PathBuf::from(xdg).join("dev.c3dn.onda");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("dev.c3dn.onda");
+        }
+    }
+    std::env::temp_dir().join("onda")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Initialize and register AppState BEFORE creating any WebView windows so
+    // frontend IPC calls on initial mount can NEVER race with `.manage()`.
+    let data_dir = resolve_app_data_dir();
+    let store = Arc::new(AppStore::load(data_dir.clone()));
+    let audio = Arc::new(AudioManager::new());
+    let engine = Arc::new(EngineManager::new(data_dir));
+    let hotkeys_paused = Arc::new(AtomicBool::new(false));
+    let hotkey_manager = Arc::new(HotkeyManager::new(hotkeys_paused.clone()));
+
+    let state = Arc::new(AppState {
+        store: store.clone(),
+        audio,
+        engine: engine.clone(),
+        hotkey_manager: hotkey_manager.clone(),
+        hotkeys_paused,
+        is_recording: Arc::new(AtomicBool::new(false)),
+        is_processing: Arc::new(AtomicBool::new(false)),
+        sandbox_mode: Arc::new(AtomicBool::new(false)),
+        hands_free_locked: Arc::new(AtomicBool::new(false)),
+        active_command_mode: Arc::new(AtomicBool::new(false)),
+        active_app_at_start: Mutex::new(None),
+        press_started_at: Mutex::new(None),
+        last_tap_released_at: Mutex::new(None),
+        streaming: Mutex::new(None),
+    });
+
+    let setup_state = state.clone();
+
     tauri::Builder::default()
+        .manage(state)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -229,36 +289,10 @@ pub fn run() {
                 })
                 .build(),
         )
-        .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("onda"));
-
-            let store = Arc::new(AppStore::load(data_dir.clone()));
-            let audio = Arc::new(AudioManager::new());
-            let engine = Arc::new(EngineManager::new(data_dir));
-            let hotkeys_paused = Arc::new(AtomicBool::new(false));
-            let hotkey_manager = Arc::new(HotkeyManager::new(hotkeys_paused.clone()));
-
-            let state = Arc::new(AppState {
-                store: store.clone(),
-                audio,
-                engine: engine.clone(),
-                hotkey_manager: hotkey_manager.clone(),
-                hotkeys_paused,
-                is_recording: Arc::new(AtomicBool::new(false)),
-                is_processing: Arc::new(AtomicBool::new(false)),
-                sandbox_mode: Arc::new(AtomicBool::new(false)),
-                hands_free_locked: Arc::new(AtomicBool::new(false)),
-                active_command_mode: Arc::new(AtomicBool::new(false)),
-                active_app_at_start: Mutex::new(None),
-                press_started_at: Mutex::new(None),
-                last_tap_released_at: Mutex::new(None),
-                streaming: Mutex::new(None),
-            });
-
-            app.manage(state.clone());
+        .setup(move |app| {
+            let state = setup_state.clone();
+            let store = state.store.clone();
+            let hotkey_manager = state.hotkey_manager.clone();
 
             // Register saved global hotkeys and start native listener (Windows)
             let cfg = store.get_config();

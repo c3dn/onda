@@ -20,6 +20,7 @@ import type {
 
 export function App() {
   const [loading, setLoading] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
   const [hardware, setHardware] = useState<HardwareInfo | null>(null);
   const [config, setConfig] = useState<OndaConfig | null>(null);
   const [models, setModels] = useState<ModelSpec[]>([]);
@@ -59,10 +60,27 @@ export function App() {
     document.documentElement.setAttribute("data-theme", cfg.theme || "dark");
   }, []);
 
+  const bootWithRetry = useCallback(async () => {
+    setBootError(null);
+    setLoading(true);
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        await refreshAll();
+        setLoading(false);
+        return;
+      } catch (err) {
+        lastErr = err;
+        await new Promise((r) => window.setTimeout(r, 200 * (attempt + 1)));
+      }
+    }
+    console.error("Onda startup failed:", lastErr);
+    setBootError(String(lastErr));
+    setLoading(false);
+  }, [refreshAll]);
+
   useEffect(() => {
-    refreshAll()
-      .catch(console.error)
-      .finally(() => setLoading(false));
+    void bootWithRetry();
 
     // Silent periodic auto-update check (startup + every 30 min + on focus if > 15 min stale)
     const runSilentUpdateCheck = () => {
@@ -115,7 +133,7 @@ export function App() {
       unEng?.();
       unDict?.();
     };
-  }, [refreshAll]);
+  }, [bootWithRetry]);
 
   const handleConfigChange = async (next: OndaConfig) => {
     setConfig(next);
@@ -192,11 +210,32 @@ export function App() {
             </div>
           }
         />
-        <div className="flex-1 flex flex-col items-center justify-center gap-3">
+        <div className="flex-1 flex flex-col items-center justify-center gap-3 px-6 text-center">
           <OndaMark size={38} />
-          <span className="text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
-            Onda wird gestartet…
-          </span>
+          {bootError ? (
+            <>
+              <span className="text-[13.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
+                Onda konnte nicht initialisiert werden
+              </span>
+              <span
+                className="text-[12px] max-w-[420px] font-mono-num"
+                style={{ color: "var(--ink-tertiary)" }}
+              >
+                {bootError}
+              </span>
+              <button
+                type="button"
+                onClick={() => void bootWithRetry()}
+                className="onda-btn onda-btn-primary onda-btn-sm mt-1"
+              >
+                Erneut versuchen
+              </button>
+            </>
+          ) : (
+            <span className="text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
+              Onda wird gestartet…
+            </span>
+          )}
         </div>
       </div>
     );
