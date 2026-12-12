@@ -1,0 +1,132 @@
+export type GpuBackend = "cuda" | "vulkan" | "metal" | "cpu";
+export type CleanupLevel = "raw" | "light" | "polished";
+export type HotkeyMode = "pushToTalk" | "toggle";
+export type DictationLanguage = "auto" | "de" | "en";
+export type ModelKind = "stt" | "llm";
+export type PillStatus =
+  | "hidden"
+  | "idle"
+  | "listening"
+  | "transcribing"
+  | "cleaning"
+  | "done"
+  | "error";
+
+export interface HardwareInfo {
+  os: string;
+  arch: string;
+  cpuName: string;
+  cpuCores: number;
+  totalMemoryGb: number;
+  gpuName: string;
+  gpuVramGb: number | null;
+  cudaVersion: string | null;
+  recommendedBackend: GpuBackend;
+  recommendedSttModel: string;
+  recommendedLlmModel: string;
+  summaryBadge: string;
+}
+
+export interface OndaConfig {
+  onboardingCompleted: boolean;
+  hotkey: string;
+  hotkeyMode: HotkeyMode;
+  language: DictationLanguage;
+  cleanupLevel: CleanupLevel;
+  selectedSttModel: string;
+  selectedLlmModel: string;
+  enableAiCleanup: boolean;
+  gpuBackend: GpuBackend;
+  microphoneName: string | null;
+  autoPaste: boolean;
+  restoreClipboard: boolean;
+  showPill: boolean;
+  launchAtLogin: boolean;
+  theme: "dark" | "light";
+}
+
+export interface ModelSpec {
+  id: string;
+  name: string;
+  kind: ModelKind;
+  tagline: string;
+  description: string;
+  sizeMb: number;
+  minVramGb: number;
+  filename: string;
+  downloadUrl: string;
+  isInstalled: boolean;
+  isActive: boolean;
+  installedBytes: number;
+}
+
+export interface DownloadProgress {
+  id: string;
+  label: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedMbS: number;
+  percent: number;
+  status: "downloading" | "extracting" | "done" | "error";
+  error: string | null;
+}
+
+export interface EngineStatus {
+  whisperInstalled: boolean;
+  whisperRunning: boolean;
+  whisperModel: string | null;
+  llamaInstalled: boolean;
+  llamaRunning: boolean;
+  llamaModel: string | null;
+  gpuBackend: GpuBackend;
+  whisperPort: number;
+  llamaPort: number;
+  lastError: string | null;
+}
+
+export interface DictationEntry {
+  id: string;
+  createdAt: string;
+  rawText: string;
+  cleanedText: string;
+  appliedText: string;
+  cleanupLevel: CleanupLevel;
+  language: DictationLanguage;
+  durationMs: number;
+  sttMs: number;
+  llmMs: number;
+  totalMs: number;
+  sttModel: string;
+  llmModel: string | null;
+  usedAiCleanup: boolean;
+  revertedToRaw: boolean;
+  isSandbox: boolean;
+}
+
+export interface DictionaryTerm {
+  id: string;
+  term: string;
+  hint: string;
+  createdAt: string;
+}
+
+export interface SnippetItem {
+  id: string;
+  trigger: string;
+  replacement: string;
+  createdAt: string;
+}
+
+export interface PillPayload {
+  status: PillStatus;
+  message: string;
+  elapsedMs: number;
+  cleanupLevel: CleanupLevel;
+  hotkey: string;
+}
+
+export interface AudioLevelPayload {
+  rms: number;
+  bars: number[];
+  elapsedMs: number;
+}
