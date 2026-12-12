@@ -30,7 +30,7 @@ import type {
 } from "../types/onda";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import { LiveWaveform, OndaMark } from "./OndaMark";
-import { WindowTitlebar } from "./WindowTitlebar";
+import { isMacOS, WindowTitlebar } from "./WindowTitlebar";
 
 interface OnboardingWizardProps {
   hardware: HardwareInfo;
@@ -520,7 +520,7 @@ export function OnboardingWizard({
       style={{
         background:
           "radial-gradient(64% 42% at 50% 0%, rgba(232, 164, 88, 0.055) 0%, transparent 72%), var(--bg-canvas)",
-        border: "1px solid var(--border-hairline)",
+        border: isMacOS() ? undefined : "1px solid var(--border-hairline)",
       }}
     >
       {/* Seamlessly Integrated Frameless Setup Titlebar */}

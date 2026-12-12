@@ -50,7 +50,7 @@ import type {
 } from "../types/onda";
 import { HotkeyRecorder, formatHotkeyLabel, type HotkeyPreset } from "./HotkeyRecorder";
 import { OndaMark } from "./OndaMark";
-import { WindowTitlebar } from "./WindowTitlebar";
+import { isMacOS, WindowTitlebar } from "./WindowTitlebar";
 
 type NavTab = "activity" | "dictionary" | "snippets" | "styles" | "models" | "settings";
 
@@ -847,7 +847,7 @@ export function HubApp({
       className="h-screen w-screen flex flex-col overflow-hidden"
       style={{
         background: "var(--bg-canvas)",
-        border: "1px solid var(--border-hairline)",
+        border: isMacOS() ? undefined : "1px solid var(--border-hairline)",
       }}
     >
       {/* Seamlessly Integrated Frameless Window Titlebar */}

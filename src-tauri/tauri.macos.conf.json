@@ -1,0 +1,37 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Onda",
+        "url": "index.html",
+        "width": 1060,
+        "height": 720,
+        "minWidth": 880,
+        "minHeight": 600,
+        "center": true,
+        "resizable": true,
+        "decorations": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "shadow": true,
+        "backgroundColor": "#09090B"
+      },
+      {
+        "label": "pill",
+        "title": "Onda Pill",
+        "url": "pill.html",
+        "width": 292,
+        "height": 68,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "shadow": false,
+        "visible": false
+      }
+    ]
+  }
+}
