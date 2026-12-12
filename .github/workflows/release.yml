@@ -68,25 +68,14 @@ jobs:
           curl -fsSL -o /tmp/llama-macos.tar.gz "$LLAMA_URL"
           tar -xzf /tmp/llama-macos.tar.gz -C src-tauri/resources/binaries/llama --strip-components=1 || tar -xzf /tmp/llama-macos.tar.gz -C src-tauri/resources/binaries/llama
 
-      - name: Bundle Windows GPU engines (Vulkan + Whisper x64)
+      - name: Note Windows dynamic GPU engine provisioning
         if: matrix.platform == 'windows-latest'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "src-tauri/resources/binaries/whisper", "src-tauri/resources/binaries/llama" | Out-Null
-
-          $whisperReleases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10" -Headers @{"User-Agent"="onda-ci"}
-          $whisperAsset = $whisperReleases | ForEach-Object { $_.assets } | Where-Object { $_.name -eq "whisper-bin-x64.zip" } | Select-Object -First 1
-          if ($whisperAsset) {
-            Invoke-WebRequest -Uri $whisperAsset.browser_download_url -OutFile "$env:TEMP\whisper.zip"
-            Expand-Archive -Path "$env:TEMP\whisper.zip" -DestinationPath "src-tauri/resources/binaries/whisper" -Force
-          }
-
-          $llamaReleases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10" -Headers @{"User-Agent"="onda-ci"}
-          $llamaAsset = $llamaReleases | ForEach-Object { $_.assets } | Where-Object { $_.name -like "*bin-win-vulkan-x64.zip" } | Select-Object -First 1
-          if ($llamaAsset) {
-            Invoke-WebRequest -Uri $llamaAsset.browser_download_url -OutFile "$env:TEMP\llama.zip"
-            Expand-Archive -Path "$env:TEMP\llama.zip" -DestinationPath "src-tauri/resources/binaries/llama" -Force
-          }
+          # Keep the Windows installer lightweight (~2.2 MB) so Onda's onboarding automatically
+          # installs the exact GPU-matched CUDA 12.4/13.5 or Vulkan engine for the user's GPU
+          # (or skips local engines completely when using Groq / OpenRouter Ultra-Light mode).
+          Write-Host "Windows installer uses automatic hardware-matched GPU engine setup."
 
       - name: Build Tauri All-in-One Installer
         uses: tauri-apps/tauri-action@v0

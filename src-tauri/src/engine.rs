@@ -102,7 +102,12 @@ impl EngineManager {
             "whisper-server"
         };
 
-        // 1. Bundled inside installer resources
+        // 1. Hardware-matched engine downloaded into app data dir (preferred over fallback bundles)
+        if let Some(found) = find_file_recursive(&self.whisper_dir(), exe_name) {
+            return Some(found);
+        }
+
+        // 2. Bundled inside installer resources (e.g. macOS Apple Silicon Metal)
         if let Ok(res_dir) = app.path().resource_dir() {
             for candidate in [
                 res_dir.join("binaries").join("whisper").join(exe_name),
@@ -113,11 +118,6 @@ impl EngineManager {
                     return Some(candidate);
                 }
             }
-        }
-
-        // 2. Downloaded into app data dir
-        if let Some(found) = find_file_recursive(&self.whisper_dir(), exe_name) {
-            return Some(found);
         }
 
         // 3. System PATH (e.g. Homebrew whisper-cpp on macOS)
@@ -131,7 +131,12 @@ impl EngineManager {
             "llama-server"
         };
 
-        // 1. Bundled inside installer resources
+        // 1. Hardware-matched engine downloaded into app data dir (preferred over fallback bundles)
+        if let Some(found) = find_file_recursive(&self.llama_dir(), exe_name) {
+            return Some(found);
+        }
+
+        // 2. Bundled inside installer resources (e.g. macOS Apple Silicon Metal)
         if let Ok(res_dir) = app.path().resource_dir() {
             for candidate in [
                 res_dir.join("binaries").join("llama").join(exe_name),
@@ -142,11 +147,6 @@ impl EngineManager {
                     return Some(candidate);
                 }
             }
-        }
-
-        // 2. Downloaded into app data dir
-        if let Some(found) = find_file_recursive(&self.llama_dir(), exe_name) {
-            return Some(found);
         }
 
         // 3. System PATH
