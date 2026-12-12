@@ -1,25 +1,36 @@
 @import "tailwindcss";
 
+@theme {
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Newsreader", Georgia, "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
 :root,
 [data-theme="dark"] {
-  --bg-canvas: #0a0a0c;
-  --bg-surface: #121215;
-  --bg-elevated: #121215;
-  --bg-raised: #1a1a1f;
-  --bg-raised-hover: #222229;
-  --bg-well: #070709;
+  color-scheme: dark;
 
-  --ink-primary: #f5f4f0;
-  --ink-secondary: #aaa8a2;
-  --ink-tertiary: #7d7b76;
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Newsreader", Georgia, "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --cta-bg: #f5f4f0;
-  --cta-bg-hover: #ffffff;
-  --cta-ink: #0a0a0c;
+  --bg-canvas: #09090b;
+  --bg-surface: #111114;
+  --bg-raised: #18181c;
+  --bg-raised-hover: #202026;
+  --bg-well: #060608;
+
+  --ink-primary: #f4f3ee;
+  --ink-secondary: #aaa8a1;
+  --ink-tertiary: #8c8982;
+
+  --cta-bg: #f4f3ee;
+  --cta-hover: #ffffff;
+  --cta-ink: #09090b;
 
   --accent: #e8a458;
   --accent-hover: #f0b46e;
-  --accent-ink: #0a0a0c;
+  --accent-ink: #09090b;
   --accent-soft: rgba(232, 164, 88, 0.13);
   --accent-ring: rgba(232, 164, 88, 0.36);
 
@@ -33,46 +44,47 @@
   --border-emphasis: rgba(255, 255, 255, 0.22);
 
   --selection-bg: rgba(232, 164, 88, 0.28);
-  --selection-ink: #f5f4f0;
+  --selection-ink: #f4f3ee;
 
-  --shadow-pill: 0 14px 36px rgba(0, 0, 0, 0.62);
+  --shadow-pill: 0 6px 12px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 
 [data-theme="light"] {
+  color-scheme: light;
+
   --bg-canvas: #f6f5f1;
   --bg-surface: #ffffff;
-  --bg-elevated: #ffffff;
   --bg-raised: #eceae3;
   --bg-raised-hover: #e2dfd6;
   --bg-well: #eeece5;
 
   --ink-primary: #141312;
   --ink-secondary: #56534d;
-  --ink-tertiary: #6e6a62;
+  --ink-tertiary: #605c54;
 
   --cta-bg: #141312;
-  --cta-bg-hover: #262523;
+  --cta-hover: #262523;
   --cta-ink: #f6f5f1;
 
-  --accent: #b86c1b;
-  --accent-hover: #9f5c15;
+  --accent: #94520c;
+  --accent-hover: #7d4409;
   --accent-ink: #ffffff;
-  --accent-soft: rgba(184, 108, 27, 0.12);
-  --accent-ring: rgba(184, 108, 27, 0.34);
+  --accent-soft: rgba(148, 82, 12, 0.10);
+  --accent-ring: rgba(148, 82, 12, 0.34);
 
-  --signal-live: #cf3d30;
-  --signal-live-soft: rgba(207, 61, 48, 0.12);
-  --signal-ok: #207d50;
-  --signal-ok-soft: rgba(32, 125, 80, 0.12);
+  --signal-live: #b83226;
+  --signal-live-soft: rgba(184, 50, 38, 0.10);
+  --signal-ok: #186a42;
+  --signal-ok-soft: rgba(24, 106, 66, 0.10);
 
   --border-hairline: rgba(20, 19, 18, 0.08);
   --border-subtle: rgba(20, 19, 18, 0.13);
   --border-emphasis: rgba(20, 19, 18, 0.24);
 
-  --selection-bg: rgba(184, 108, 27, 0.22);
+  --selection-bg: rgba(148, 82, 12, 0.20);
   --selection-ink: #141312;
 
-  --shadow-pill: 0 12px 30px rgba(0, 0, 0, 0.36);
+  --shadow-pill: 0 6px 12px rgba(20, 19, 18, 0.16);
 }
 
 * {
@@ -83,7 +95,10 @@ html,
 body {
   margin: 0;
   padding: 0;
-  font-family: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  letter-spacing: 0.005em;
   background-color: var(--bg-canvas);
   color: var(--ink-primary);
   -webkit-font-smoothing: antialiased;
@@ -108,6 +123,11 @@ body.pill-body {
   color: var(--selection-ink);
 }
 
+::placeholder {
+  color: var(--ink-tertiary);
+  opacity: 1;
+}
+
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -120,22 +140,33 @@ select {
 }
 
 .font-editorial {
-  font-family: "Instrument Serif", Georgia, "Times New Roman", serif;
+  font-family: var(--font-display);
   font-weight: 400;
+  font-optical-sizing: auto;
   letter-spacing: -0.02em;
+  line-height: 1.08;
   text-wrap: balance;
 }
 
 .font-mono-num {
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+
+.prose-dictation {
+  font-size: 15px;
+  line-height: 1.6;
+  letter-spacing: 0;
+  max-width: 68ch;
+  text-wrap: pretty;
 }
 
 .selectable {
   user-select: text;
 }
 
-/* Monochrome & quiet pill buttons */
+/* Monochrome & architectural buttons */
 .onda-btn {
   display: inline-flex;
   align-items: center;
@@ -143,7 +174,7 @@ select {
   gap: 7px;
   height: 36px;
   padding: 0 16px;
-  border-radius: 9999px;
+  border-radius: 6px;
   font-size: 13px;
   font-weight: 500;
   line-height: 1;
@@ -157,7 +188,7 @@ select {
 }
 
 .onda-btn:active:not(:disabled) {
-  transform: scale(0.975);
+  transform: scale(0.98);
 }
 
 .onda-btn:disabled {
@@ -172,7 +203,7 @@ select {
 }
 
 .onda-btn-primary:hover:not(:disabled) {
-  background: var(--cta-bg-hover);
+  background: var(--cta-hover);
 }
 
 .onda-btn-secondary {
@@ -197,22 +228,266 @@ select {
 }
 
 .onda-btn-sm {
-  height: 30px;
+  height: 32px;
   padding: 0 12px;
+  border-radius: 6px;
   font-size: 12px;
+}
+
+/* Architectural icon button */
+.onda-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  transition:
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.onda-icon-btn:hover:not(:disabled) {
+  background: var(--bg-raised);
+  color: var(--ink-primary);
+}
+
+.onda-icon-btn[data-active="true"] {
+  background: var(--bg-raised);
+  border-color: var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.onda-icon-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.onda-icon-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* Sidebar navigation item */
+.onda-nav-item {
+  display: flex;
+  align-items: center;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  transition:
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.onda-nav-item:hover:not(:disabled):not([data-active="true"]) {
+  background: var(--bg-raised);
+  color: var(--ink-primary);
+}
+
+.onda-nav-item[data-active="true"] {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.onda-nav-item:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+/* Concentric segmented control */
+.onda-segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+}
+
+.onda-segmented-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.onda-segmented-btn:hover:not(:disabled):not([data-active="true"]):not([aria-pressed="true"]) {
+  color: var(--ink-primary);
+}
+
+.onda-segmented-btn[data-active="true"],
+.onda-segmented-btn[aria-pressed="true"] {
+  background: var(--bg-raised);
+  color: var(--ink-primary);
+}
+
+.onda-segmented-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.onda-segmented-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* Architectural toggle switch */
+.onda-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-well);
+  cursor: pointer;
+  transition:
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.onda-switch:hover:not(:disabled) {
+  border-color: var(--border-emphasis);
+}
+
+.onda-switch[aria-checked="true"],
+.onda-switch[data-checked="true"],
+.onda-switch[data-active="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.onda-switch:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.onda-switch:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.onda-switch-thumb {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--ink-secondary);
+  transform: translateX(0);
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.onda-switch[aria-checked="true"] .onda-switch-thumb,
+.onda-switch[data-checked="true"] .onda-switch-thumb,
+.onda-switch[data-active="true"] .onda-switch-thumb {
+  background: var(--accent-ink);
+  transform: translateX(16px);
+}
+
+/* Inline architectural tags */
+.onda-tag,
+.onda-tag-accent {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.03em;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+  color: var(--ink-secondary);
+}
+
+.onda-tag-accent {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+}
+
+/* Row delete action */
+.onda-row-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-tertiary);
+  opacity: 0.45;
+  cursor: pointer;
+  transition:
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.group:hover .onda-row-delete,
+.group:focus-within .onda-row-delete,
+.onda-row-delete:hover,
+.onda-row-delete:focus-visible {
+  opacity: 1;
+}
+
+.onda-row-delete:hover:not(:disabled) {
+  background: var(--signal-live-soft);
+  color: var(--signal-live);
+}
+
+.onda-row-delete:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.onda-row-delete:disabled {
+  opacity: 0.25;
+  cursor: not-allowed;
 }
 
 /* Recessed obsidian well & inputs */
 .onda-well {
   background: var(--bg-well);
   border: 1px solid var(--border-hairline);
-  border-radius: 12px;
+  border-radius: 10px;
 }
 
-.onda-row-lifted {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
-  border-radius: 12px;
+.onda-well:has(textarea:focus-visible) {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .onda-input {
@@ -220,37 +495,48 @@ select {
   background: var(--bg-well);
   color: var(--ink-primary);
   border: 1px solid var(--border-subtle);
-  border-radius: 10px;
+  border-radius: 6px;
   padding: 9px 12px;
   font-size: 13px;
   font-family: inherit;
   line-height: 1.45;
-  outline: none;
   transition:
     border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
     background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+input.onda-input,
+select.onda-input {
+  height: 36px;
+  padding: 0 12px;
 }
 
 .onda-input:focus {
   border-color: var(--accent);
 }
 
-.onda-input::placeholder {
-  color: var(--ink-tertiary);
-  opacity: 1;
+.onda-input:focus:not(:focus-visible) {
+  outline: none;
+  border-color: var(--accent);
 }
 
 select.onda-input {
   cursor: pointer;
 }
 
+select.onda-input option {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
 .onda-kbd {
   display: inline-flex;
   align-items: center;
   padding: 2px 7px;
-  border-radius: 6px;
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  border-radius: 4px;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
   font-size: 11px;
   font-weight: 500;
   color: var(--ink-primary);
@@ -276,7 +562,7 @@ select.onda-input {
 }
 ::-webkit-scrollbar-thumb {
   background: var(--border-subtle);
-  border-radius: 9999px;
+  border-radius: 2px;
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--border-emphasis);
@@ -316,11 +602,11 @@ select.onda-input {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .wave-processing-bar,
-  .live-dot-pulse,
-  .onda-btn,
-  .onda-input {
-    animation: none !important;
-    transition: none !important;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

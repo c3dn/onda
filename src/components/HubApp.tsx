@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Activity,
   AlertTriangle,
@@ -15,8 +16,8 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  RotateCw,
   Settings,
-  Sparkles,
   Square,
   Sun,
   Trash2,
@@ -65,6 +66,8 @@ interface HubAppProps {
   onInstallUpdate: () => Promise<void>;
 }
 
+const GITHUB_RELEASES_URL = "https://github.com/c3dn/onda/releases";
+
 const CLEANUP_OPTIONS: { value: CleanupLevel; label: string; desc: string }[] = [
   { value: "raw", label: "Aus", desc: "Rohtranskript 1:1" },
   { value: "light", label: "Leicht", desc: "Füllwörter & Interpunktion" },
@@ -75,6 +78,24 @@ const LANG_OPTIONS: { value: DictationLanguage; label: string }[] = [
   { value: "auto", label: "Auto (DE/EN)" },
   { value: "de", label: "Deutsch" },
   { value: "en", label: "English" },
+];
+
+const HOTKEY_MODE_OPTIONS: { value: HotkeyMode; label: string; hint: string }[] = [
+  {
+    value: "smart",
+    label: "Smart",
+    hint: "Smart: Halten & loslassen · 2× tippen für Hands-Free (1× tippen stoppt).",
+  },
+  {
+    value: "pushToTalk",
+    label: "Halten",
+    hint: "Halten: Gedrückt halten zum Sprechen, loslassen zum Einfügen.",
+  },
+  {
+    value: "toggle",
+    label: "Ein/Aus",
+    hint: "Ein/Aus: 1× tippen startet die Aufnahme, 1× tippen fügt ein.",
+  },
 ];
 
 const OPENROUTER_PRESETS = [
@@ -92,8 +113,8 @@ const UNLOAD_OPTIONS = [
 
 function getTimeGreeting(): string {
   const hour = new Date().getHours();
-  if (hour < 12) return "Guten Morgen";
-  if (hour < 18) return "Guten Tag";
+  if (hour >= 5 && hour < 12) return "Guten Morgen";
+  if (hour >= 12 && hour < 18) return "Guten Tag";
   return "Guten Abend";
 }
 
@@ -101,6 +122,17 @@ function formatCleanupLabel(level: CleanupLevel): string {
   if (level === "polished") return "Poliert";
   if (level === "light") return "Leicht";
   return "Aus";
+}
+
+function formatAvgMs(ms: number): string {
+  if (ms >= 1000) {
+    return `${(ms / 1000).toFixed(1)} s`;
+  }
+  return `${ms} ms`;
+}
+
+function formatBytesMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
 }
 
 function formatRelativeTime(iso: string): string {
@@ -127,6 +159,12 @@ function isSameDay(iso: string): boolean {
   );
 }
 
+function openExternalUrl(url: string) {
+  openUrl(url).catch(() => {
+    window.open(url, "_blank", "noopener,noreferrer");
+  });
+}
+
 export function HubApp({
   hardware,
   config,
@@ -151,24 +189,46 @@ export function HubApp({
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
+  const [dictationError, setDictationError] = useState<string | null>(null);
+  const [undoingId, setUndoingId] = useState<string | null>(null);
+  const [undoError, setUndoError] = useState<{ id: string; msg: string } | null>(null);
 
   // Dictionary form
   const [newTerm, setNewTerm] = useState("");
   const [newHint, setNewHint] = useState("");
+  const [submittingTerm, setSubmittingTerm] = useState(false);
 
   // Snippet form
   const [newTrigger, setNewTrigger] = useState("");
   const [newReplacement, setNewReplacement] = useState("");
+  const [submittingSnippet, setSubmittingSnippet] = useState(false);
 
-  // Model download / restart busy state
+  // Model download / removal / restart state
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [modelErrors, setModelErrors] = useState<Record<string, string>>({});
   const [restarting, setRestarting] = useState(false);
+
+  // History clear confirm
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
 
   // Provider connection tests
   const [testingOr, setTestingOr] = useState(false);
   const [orTestResult, setOrTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [testingGroq, setTestingGroq] = useState(false);
   const [groqTestResult, setGroqTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  // Accessible form field IDs
+  const groqKeyId = useId();
+  const openrouterKeyId = useId();
+  const openrouterModelId = useId();
+  const openrouterCustomModelId = useId();
+
+  useEffect(() => {
+    if (!confirmRemoveId) return;
+    const timer = window.setTimeout(() => setConfirmRemoveId(null), 3000);
+    return () => window.clearTimeout(timer);
+  }, [confirmRemoveId]);
 
   const sttProvider: SttProvider = config.sttProvider ?? "local";
   const cleanupProvider: CleanupProvider =
@@ -178,6 +238,7 @@ export function HubApp({
   const groqApiKey = config.groqApiKey ?? "";
   const idleUnloadMinutes = config.idleUnloadMinutes ?? 5;
   const streamingEnabled = config.streamingEnabled ?? true;
+  const usesLocalEngine = sttProvider === "local" || cleanupProvider === "local";
 
   const isCustomOpenRouterModel = !OPENROUTER_PRESETS.some((p) => p.id === openrouterModel);
   const [customModelMode, setCustomModelMode] = useState<boolean>(isCustomOpenRouterModel);
@@ -193,6 +254,7 @@ export function HubApp({
         : 0;
     return {
       count: history.length,
+      todayCount: todayEntries.length,
       todayWords,
       totalWords,
       avgMs,
@@ -204,6 +266,13 @@ export function HubApp({
       ? selectedEntryId
       : (history[0]?.id ?? null);
 
+  const installedModelCount = useMemo(
+    () => models.filter((m) => m.isInstalled).length,
+    [models],
+  );
+  const sttModels = useMemo(() => models.filter((m) => m.kind === "stt"), [models]);
+  const llmModels = useMemo(() => models.filter((m) => m.kind === "llm"), [models]);
+
   const handleCopy = async (id: string, text: string) => {
     await ondaApi.copyText(text);
     setCopiedId(id);
@@ -211,8 +280,20 @@ export function HubApp({
   };
 
   const handleUndoAi = async (id: string) => {
-    await ondaApi.toggleUndoAiEdit(id);
-    await onRefreshAll();
+    if (undoingId === id) return;
+    setUndoingId(id);
+    setUndoError((curr) => (curr?.id === id ? null : curr));
+    try {
+      await ondaApi.toggleUndoAiEdit(id);
+      await onRefreshAll();
+    } catch (err) {
+      setUndoError({
+        id,
+        msg: `Umschalten fehlgeschlagen (${String(err)}) – bitte erneut versuchen.`,
+      });
+    } finally {
+      setUndoingId(null);
+    }
   };
 
   const handleDeleteHistory = async (id: string) => {
@@ -221,39 +302,74 @@ export function HubApp({
   };
 
   const handleToggleQuickDictation = async () => {
+    setDictationError(null);
     if (isRecording) {
       setIsRecording(false);
-      await ondaApi.stopDictation().catch(() => {});
-      await onRefreshAll();
+      try {
+        await ondaApi.stopDictation();
+        await onRefreshAll();
+      } catch (err) {
+        setDictationError(
+          `Aufnahme konnte nicht beendet werden (${String(err)}) – Mikrofon und Engine prüfen.`,
+        );
+      }
     } else {
       setIsRecording(true);
-      await ondaApi.startDictation().catch(() => setIsRecording(false));
+      try {
+        await ondaApi.startDictation();
+      } catch (err) {
+        setIsRecording(false);
+        setDictationError(
+          `Diktat konnte nicht gestartet werden (${String(err)}) – Mikrofon und Provider prüfen.`,
+        );
+      }
     }
   };
 
   const handleAddTerm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTerm.trim()) return;
-    await ondaApi.addDictionaryTerm(newTerm.trim(), newHint.trim());
-    setNewTerm("");
-    setNewHint("");
-    await onRefreshAll();
+    if (!newTerm.trim() || submittingTerm) return;
+    setSubmittingTerm(true);
+    try {
+      await ondaApi.addDictionaryTerm(newTerm.trim(), newHint.trim());
+      setNewTerm("");
+      setNewHint("");
+      await onRefreshAll();
+    } finally {
+      setSubmittingTerm(false);
+    }
   };
 
   const handleAddSnippet = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTrigger.trim() || !newReplacement.trim()) return;
-    await ondaApi.addSnippet(newTrigger.trim(), newReplacement.trim());
-    setNewTrigger("");
-    setNewReplacement("");
-    await onRefreshAll();
+    if (!newTrigger.trim() || !newReplacement.trim() || submittingSnippet) return;
+    setSubmittingSnippet(true);
+    try {
+      await ondaApi.addSnippet(newTrigger.trim(), newReplacement.trim());
+      setNewTrigger("");
+      setNewReplacement("");
+      await onRefreshAll();
+    } finally {
+      setSubmittingSnippet(false);
+    }
   };
 
   const handleDownloadModel = async (id: string) => {
     setBusyModelId(id);
+    setModelErrors((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     try {
       await ondaApi.downloadModel(id);
       await onRefreshAll();
+    } catch (err) {
+      setModelErrors((prev) => ({
+        ...prev,
+        [id]: `Download fehlgeschlagen (${String(err)}) – Verbindung und Speicherplatz prüfen.`,
+      }));
     } finally {
       setBusyModelId(null);
     }
@@ -273,8 +389,16 @@ export function HubApp({
   };
 
   const handleRemoveModel = async (id: string) => {
-    await ondaApi.removeModel(id);
-    await onRefreshAll();
+    setConfirmRemoveId(null);
+    try {
+      await ondaApi.removeModel(id);
+      await onRefreshAll();
+    } catch (err) {
+      setModelErrors((prev) => ({
+        ...prev,
+        [id]: `Entfernen fehlgeschlagen (${String(err)}).`,
+      }));
+    }
   };
 
   const handleRestartEngines = async () => {
@@ -289,7 +413,10 @@ export function HubApp({
 
   const handleTestOpenRouter = async () => {
     if (!openrouterApiKey.trim()) {
-      setOrTestResult({ ok: false, msg: "API-Key fehlt" });
+      setOrTestResult({
+        ok: false,
+        msg: "API-Key fehlt – Key oben einfügen und erneut prüfen.",
+      });
       return;
     }
     setTestingOr(true);
@@ -302,7 +429,10 @@ export function HubApp({
       );
       setOrTestResult({ ok: true, msg: msg || "Verbunden" });
     } catch (err) {
-      setOrTestResult({ ok: false, msg: String(err) });
+      setOrTestResult({
+        ok: false,
+        msg: `Verbindung fehlgeschlagen (${String(err)}) – Key und Internetverbindung prüfen.`,
+      });
     } finally {
       setTestingOr(false);
     }
@@ -310,7 +440,10 @@ export function HubApp({
 
   const handleTestGroq = async () => {
     if (!groqApiKey.trim()) {
-      setGroqTestResult({ ok: false, msg: "API-Key fehlt" });
+      setGroqTestResult({
+        ok: false,
+        msg: "API-Key fehlt – Key oben einfügen und erneut prüfen.",
+      });
       return;
     }
     setTestingGroq(true);
@@ -319,26 +452,19 @@ export function HubApp({
       const msg = await ondaApi.testProviderConnection("groq", groqApiKey.trim());
       setGroqTestResult({ ok: true, msg: msg || "Verbunden" });
     } catch (err) {
-      setGroqTestResult({ ok: false, msg: String(err) });
+      setGroqTestResult({
+        ok: false,
+        msg: `Verbindung fehlgeschlagen (${String(err)}) – Key und Internetverbindung prüfen.`,
+      });
     } finally {
       setTestingGroq(false);
     }
   };
 
-  const navItems: { id: NavTab; label: string; icon: React.ReactNode; count?: number }[] = [
+  const navItems: { id: NavTab; label: string; icon: React.ReactNode }[] = [
     { id: "activity", label: "Verlauf", icon: <Activity size={15} strokeWidth={1.75} /> },
-    {
-      id: "dictionary",
-      label: "Wörterbuch",
-      icon: <BookA size={15} strokeWidth={1.75} />,
-      count: dictionary.length,
-    },
-    {
-      id: "snippets",
-      label: "Snippets",
-      icon: <Zap size={15} strokeWidth={1.75} />,
-      count: snippets.length,
-    },
+    { id: "dictionary", label: "Wörterbuch", icon: <BookA size={15} strokeWidth={1.75} /> },
+    { id: "snippets", label: "Snippets", icon: <Zap size={15} strokeWidth={1.75} /> },
     { id: "models", label: "Modelle & Engine", icon: <Cpu size={15} strokeWidth={1.75} /> },
     { id: "settings", label: "Einstellungen", icon: <Settings size={15} strokeWidth={1.75} /> },
   ];
@@ -361,6 +487,154 @@ export function HubApp({
           ? `Instant · ${config.gpuBackend.toUpperCase()}`
           : `Lokal · ${config.gpuBackend.toUpperCase()}`;
 
+  const activeHotkeyModeMeta =
+    HOTKEY_MODE_OPTIONS.find((opt) => opt.value === config.hotkeyMode) ?? HOTKEY_MODE_OPTIONS[0];
+
+  const renderModelRow = (m: ModelSpec) => {
+    const dl = downloads[m.id];
+    const isDownloading =
+      busyModelId === m.id || (dl && (dl.status === "downloading" || dl.status === "extracting"));
+    const isConfirming = confirmRemoveId === m.id;
+    const sizeText =
+      m.sizeMb >= 1024 ? `${(m.sizeMb / 1024).toFixed(2)} GB` : `${m.sizeMb} MB`;
+    const rowError = dl?.status === "error" ? dl.error : modelErrors[m.id];
+    const progressRatio = dl ? Math.min(100, Math.max(0, dl.percent)) / 100 : 0;
+
+    return (
+      <div key={m.id} className="group py-3 px-0 onda-hairline-b space-y-2.5">
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[14px] font-medium">{m.name}</span>
+              {m.isActive && (
+                <span className="onda-tag onda-tag-accent rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-mono-num font-medium">
+                  Aktiv
+                </span>
+              )}
+              {m.isInstalled && !m.isActive && (
+                <span className="onda-tag rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-mono-num font-medium">
+                  Installiert
+                </span>
+              )}
+            </div>
+            <p className="text-[13px] m-0 max-w-[60ch]" style={{ color: "var(--ink-secondary)" }}>
+              {m.description}
+            </p>
+            <div className="text-[11.5px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
+              {m.kind.toUpperCase()} · {sizeText} · ab {m.minVramGb} GB VRAM/RAM
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {m.isInstalled ? (
+              <>
+                {!m.isActive && (
+                  <button
+                    type="button"
+                    onClick={() => handleActivateModel(m)}
+                    className="onda-btn onda-btn-secondary onda-btn-sm"
+                  >
+                    Aktivieren
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={m.isActive || Boolean(isDownloading)}
+                  onClick={() => {
+                    if (isConfirming) {
+                      void handleRemoveModel(m.id);
+                    } else {
+                      setConfirmRemoveId(m.id);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (isConfirming) setConfirmRemoveId(null);
+                  }}
+                  className={
+                    isConfirming
+                      ? "h-8 px-2.5 rounded-[6px] text-[12px] font-medium border border-[var(--signal-live)] bg-[var(--signal-live-soft)] text-[var(--signal-live)] cursor-pointer transition-[background-color,color,transform] duration-150 active:scale-[0.98]"
+                      : "onda-row-delete w-7 h-7 p-0 rounded-[6px] flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ink-tertiary)] hover:text-[var(--signal-live)] hover:bg-[var(--signal-live-soft)] disabled:opacity-30 disabled:cursor-not-allowed transition-[background-color,color,opacity,transform] duration-150 active:scale-[0.98]"
+                  }
+                  aria-label={
+                    isConfirming
+                      ? `${m.name} endgültig löschen bestätigen`
+                      : `${m.name} löschen`
+                  }
+                  title={
+                    m.isActive
+                      ? "Aktives Modell kann nicht gelöscht werden"
+                      : isConfirming
+                        ? "Erneut klicken zum Löschen"
+                        : "Modell löschen"
+                  }
+                >
+                  {isConfirming ? "Löschen?" : <Trash2 size={13.5} strokeWidth={1.75} />}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleDownloadModel(m.id)}
+                disabled={Boolean(isDownloading)}
+                className="onda-btn onda-btn-secondary onda-btn-sm"
+              >
+                {isDownloading ? (
+                  <Loader2 size={13} strokeWidth={1.75} className="animate-spin" />
+                ) : (
+                  <Download size={13} strokeWidth={1.75} />
+                )}
+                <span>{isDownloading ? "Lädt…" : "Herunterladen"}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {dl && (dl.status === "downloading" || dl.status === "extracting") && (
+          <div className="space-y-1.5 pt-1">
+            <div
+              className="flex items-center justify-between text-[11.5px] font-mono-num"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <span>
+                {dl.status === "extracting"
+                  ? "Entpackt…"
+                  : dl.totalBytes > 0
+                    ? `${formatBytesMb(dl.downloadedBytes)} / ${formatBytesMb(dl.totalBytes)} · ${dl.percent.toFixed(0)} %`
+                    : `${dl.percent.toFixed(0)} %`}
+              </span>
+              {dl.status === "downloading" && (
+                <span>{dl.speedMbS.toFixed(1)} MB/s</span>
+              )}
+            </div>
+            <div
+              className="h-[3px] rounded-[2px] overflow-hidden"
+              style={{ background: "var(--bg-raised)" }}
+            >
+              <div
+                className="w-full h-full origin-left transition-transform duration-150"
+                style={{
+                  transform: `scaleX(${dl.status === "extracting" ? 1 : progressRatio})`,
+                  background: "var(--accent)",
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {rowError && (
+          <div
+            role="alert"
+            className="text-[12px] flex items-center gap-1.5 pt-0.5"
+            style={{ color: "var(--signal-live)" }}
+          >
+            <AlertTriangle size={13} strokeWidth={1.75} className="shrink-0" />
+            <span>{rowError}</span>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="h-screen w-screen flex overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
       {/* Featherweight 214px Left Rail — flat on canvas, hairline right seam */}
@@ -376,7 +650,7 @@ export function HubApp({
           <div className="flex items-center justify-between px-2">
             <div className="flex items-center gap-2.5">
               <OndaMark size={24} />
-              <span className="text-[14.5px] font-medium tracking-tight">Onda</span>
+              <span className="text-[15px] font-semibold tracking-[0.005em]">Onda</span>
             </div>
             <button
               type="button"
@@ -388,8 +662,7 @@ export function HubApp({
               }
               title="Farbschema wechseln"
               aria-label="Farbschema wechseln"
-              className="w-7 h-7 rounded-full flex items-center justify-center border-0 cursor-pointer transition-colors hover:bg-[var(--bg-raised)]"
-              style={{ background: "transparent", color: "var(--ink-tertiary)" }}
+              className="onda-icon-btn w-7 h-7 rounded-[6px] flex items-center justify-center border-0 bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-raised)] active:scale-[0.98] cursor-pointer transition-[background-color,color,transform] duration-150"
             >
               {config.theme === "dark" ? (
                 <Sun size={14} strokeWidth={1.75} />
@@ -407,24 +680,23 @@ export function HubApp({
                 <button
                   key={item.id}
                   type="button"
+                  data-active={active ? "true" : "false"}
+                  aria-current={active ? "page" : undefined}
                   onClick={() => setTab(item.id)}
-                  className="w-full flex items-center justify-between px-2.5 h-9 rounded-lg text-[13px] font-medium border-0 cursor-pointer transition-colors"
-                  style={{
-                    background: active ? "var(--bg-surface)" : "transparent",
-                    color: active ? "var(--ink-primary)" : "var(--ink-secondary)",
-                  }}
+                  className={`onda-nav-item w-full flex items-center gap-2.5 px-2.5 h-9 rounded-[6px] text-[13px] font-medium border cursor-pointer transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.98] ${
+                    active
+                      ? "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--ink-primary)]"
+                      : "bg-transparent border-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-raised)] hover:text-[var(--ink-primary)]"
+                  }`}
                 >
-                  <span className="flex items-center gap-2.5">
-                    <span style={{ color: active ? "var(--ink-primary)" : "var(--ink-tertiary)" }}>
-                      {item.icon}
-                    </span>
-                    <span>{item.label}</span>
+                  <span
+                    className={
+                      active ? "text-[var(--ink-primary)]" : "text-[var(--ink-tertiary)]"
+                    }
+                  >
+                    {item.icon}
                   </span>
-                  {typeof item.count === "number" && item.count > 0 && (
-                    <span className="text-[11px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
-                      {item.count}
-                    </span>
-                  )}
+                  <span>{item.label}</span>
                 </button>
               );
             })}
@@ -437,11 +709,7 @@ export function HubApp({
             <button
               type="button"
               onClick={() => setTab("settings")}
-              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-full text-[11.5px] font-medium border-0 cursor-pointer transition-colors"
-              style={{
-                background: "var(--accent-soft)",
-                color: "var(--accent)",
-              }}
+              className="w-full flex items-center gap-2 px-2.5 py-2 rounded-[6px] text-[11.5px] font-medium border border-[var(--accent-ring)] bg-[var(--accent-soft)] text-[var(--accent)] hover:bg-[var(--bg-raised)] hover:border-[var(--accent)] active:scale-[0.98] cursor-pointer transition-[background-color,border-color,transform] duration-150"
               title="Update-Details in den Einstellungen anzeigen"
             >
               <ArrowUpCircle size={13} strokeWidth={1.75} className="shrink-0" />
@@ -451,24 +719,21 @@ export function HubApp({
             </button>
           )}
 
-          <div className="pt-4 px-2 onda-hairline-t space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${isRecording ? "live-dot-pulse" : ""}`}
-                  style={{
-                    background: isRecording
-                      ? "var(--signal-live)"
-                      : enginesHealthy
-                        ? "var(--signal-ok)"
-                        : "var(--accent)",
-                  }}
-                />
-                <span className="text-[12px] truncate" style={{ color: "var(--ink-secondary)" }}>
-                  {isRecording ? "Hört zu…" : providerShortLabel}
-                </span>
-              </div>
-              <span className="onda-kbd">{config.hotkey}</span>
+          <div className="pt-4 px-2 onda-hairline-t space-y-1.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className={`w-1.5 h-1.5 rounded-[2px] shrink-0 ${isRecording ? "live-dot-pulse" : ""}`}
+                style={{
+                  background: isRecording
+                    ? "var(--signal-live)"
+                    : enginesHealthy
+                      ? "var(--signal-ok)"
+                      : "var(--accent)",
+                }}
+              />
+              <span className="text-[12px] truncate" style={{ color: "var(--ink-secondary)" }}>
+                {isRecording ? "Hört zu…" : providerShortLabel}
+              </span>
             </div>
             <div className="text-[11.5px] truncate" style={{ color: "var(--ink-tertiary)" }}>
               {sttProvider === "groq" ? "0 MB VRAM · Cloud" : hardware.gpuName}
@@ -478,115 +743,164 @@ export function HubApp({
       </aside>
 
       {/* Main Content Canvas */}
-      <main className="flex-1 h-full overflow-y-auto px-10 py-8">
-        <div className="max-w-[740px] mx-auto">
+      <main className="flex-1 h-full overflow-y-auto px-10 py-8 flex flex-col">
+        <div className="max-w-[740px] w-full mx-auto flex-1 flex flex-col">
           {/* TAB: VERLAUF (FLOW STREAM) */}
           {tab === "activity" && (
-            <div className="space-y-7">
-              <header className="flex flex-wrap items-end justify-between gap-5 pb-6 onda-hairline-b">
-                <div className="space-y-1.5">
-                  <h1 className="font-editorial text-[38px] leading-[1.06] m-0">
-                    {getTimeGreeting()}
-                  </h1>
-                  <p className="text-[13px] m-0" style={{ color: "var(--ink-secondary)" }}>
-                    {stats.count > 0 ? (
-                      <>
-                        <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
-                          {(stats.todayWords > 0 ? stats.todayWords : stats.totalWords).toLocaleString("de-DE")}
-                        </span>{" "}
-                        {stats.todayWords > 0 ? "Wörter heute" : "Wörter gesamt"}
-                        <span className="mx-2" style={{ color: "var(--ink-tertiary)" }}>
-                          ·
-                        </span>
-                        <span className="font-mono-num">Ø {stats.avgMs} ms</span>
-                      </>
-                    ) : (
-                      <span>Bereit für dein nächstes Diktat.</span>
-                    )}
-                  </p>
-                </div>
-
-                {/* Quick Controls: Cleanup Level, Language, Quiet Dictate Trigger */}
-                <div className="flex flex-wrap items-center gap-2">
-                  <div
-                    className="inline-flex p-0.5 rounded-full"
-                    style={{
-                      background: "var(--bg-well)",
-                      border: "1px solid var(--border-hairline)",
-                    }}
-                    role="group"
-                    aria-label="KI-Bereinigungsstufe"
-                  >
-                    {CLEANUP_OPTIONS.map((opt) => {
-                      const active = config.cleanupLevel === opt.value;
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => onConfigChange({ ...config, cleanupLevel: opt.value })}
-                          title={opt.desc}
-                          className="px-3 h-7 rounded-full text-[12px] font-medium border-0 cursor-pointer transition-colors"
-                          style={{
-                            background: active ? "var(--bg-raised)" : "transparent",
-                            color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
-                          }}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
+            <div className="flex-1 flex flex-col space-y-6">
+              <header className="space-y-3 pb-6 onda-hairline-b">
+                <div className="flex flex-wrap items-end justify-between gap-5">
+                  <div className="space-y-1.5">
+                    <h1 className="font-editorial text-[36px] leading-[1.08] tracking-[-0.02em] m-0">
+                      {getTimeGreeting()}
+                    </h1>
+                    <p className="text-[13px] m-0" style={{ color: "var(--ink-secondary)" }}>
+                      {stats.count > 0 ? (
+                        stats.todayWords > 0 ? (
+                          <>
+                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
+                              {stats.todayCount.toLocaleString("de-DE")}
+                            </span>{" "}
+                            {stats.todayCount === 1 ? "Diktat" : "Diktate"}
+                            <span className="mx-2" style={{ color: "var(--ink-tertiary)" }}>
+                              ·
+                            </span>
+                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
+                              {stats.todayWords.toLocaleString("de-DE")}
+                            </span>{" "}
+                            Wörter heute
+                            <span className="mx-2" style={{ color: "var(--ink-tertiary)" }}>
+                              ·
+                            </span>
+                            Ø{" "}
+                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
+                              {formatAvgMs(stats.avgMs)}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
+                              {stats.count.toLocaleString("de-DE")}
+                            </span>{" "}
+                            {stats.count === 1 ? "Diktat" : "Diktate"}
+                            <span className="mx-2" style={{ color: "var(--ink-tertiary)" }}>
+                              ·
+                            </span>
+                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
+                              {stats.totalWords.toLocaleString("de-DE")}
+                            </span>{" "}
+                            Wörter gesamt
+                            <span className="mx-2" style={{ color: "var(--ink-tertiary)" }}>
+                              ·
+                            </span>
+                            Ø{" "}
+                            <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
+                              {formatAvgMs(stats.avgMs)}
+                            </span>
+                          </>
+                        )
+                      ) : (
+                        <span>Bereit für dein nächstes Diktat.</span>
+                      )}
+                    </p>
                   </div>
 
-                  <select
-                    value={config.language}
-                    onChange={(e) =>
-                      onConfigChange({
-                        ...config,
-                        language: e.target.value as DictationLanguage,
-                      })
-                    }
-                    aria-label="Diktatsprache"
-                    className="onda-input"
+                  {/* Quick Controls: Cleanup Level, Language, Quiet Dictate Trigger */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div
+                      className="onda-segmented h-8 inline-flex items-center p-[2px] rounded-[6px] bg-[var(--bg-well)] border border-[var(--border-hairline)]"
+                      role="group"
+                      aria-label="KI-Bereinigungsstufe"
+                    >
+                      {CLEANUP_OPTIONS.map((opt) => {
+                        const active = config.cleanupLevel === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            aria-pressed={active}
+                            data-active={active ? "true" : "false"}
+                            onClick={() => onConfigChange({ ...config, cleanupLevel: opt.value })}
+                            title={opt.desc}
+                            className={`onda-segmented-btn px-2.5 h-[26px] rounded-[4px] text-[12px] font-medium border-0 cursor-pointer transition-[background-color,color,transform] duration-150 active:scale-[0.98] ${
+                              active
+                                ? "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
+                                : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-secondary)]"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <select
+                      value={config.language}
+                      onChange={(e) =>
+                        onConfigChange({
+                          ...config,
+                          language: e.target.value as DictationLanguage,
+                        })
+                      }
+                      aria-label="Diktiersprache"
+                      className="onda-input h-8 rounded-[6px] text-[12px]"
+                      style={{
+                        width: "auto",
+                        height: "32px",
+                        padding: "0 10px",
+                      }}
+                    >
+                      {LANG_OPTIONS.map((l) => (
+                        <option key={l.value} value={l.value}>
+                          {l.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    <button
+                      type="button"
+                      onClick={handleToggleQuickDictation}
+                      className="onda-btn onda-btn-primary onda-btn-sm h-8 rounded-[6px]"
+                    >
+                      {isRecording ? (
+                        <>
+                          <Square size={11} strokeWidth={2} />
+                          <span>Stoppen</span>
+                        </>
+                      ) : (
+                        <>
+                          <Mic size={13} strokeWidth={1.75} />
+                          <span>Diktieren</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {dictationError && (
+                  <div
+                    role="alert"
+                    className="px-3 py-2 rounded-[6px] text-[12px] flex items-center gap-2 border"
                     style={{
-                      width: "auto",
-                      height: "32px",
-                      padding: "0 10px",
-                      fontSize: "12px",
-                      borderRadius: "9999px",
+                      background: "var(--signal-live-soft)",
+                      borderColor: "color-mix(in srgb, var(--signal-live) 32%, transparent)",
+                      color: "var(--signal-live)",
                     }}
                   >
-                    {LANG_OPTIONS.map((l) => (
-                      <option key={l.value} value={l.value}>
-                        {l.label}
-                      </option>
-                    ))}
-                  </select>
-
-                  <button
-                    type="button"
-                    onClick={handleToggleQuickDictation}
-                    className={`onda-btn onda-btn-sm ${isRecording ? "onda-btn-primary" : "onda-btn-secondary"}`}
-                  >
-                    {isRecording ? (
-                      <>
-                        <Square size={11} strokeWidth={2} />
-                        <span>Stoppen</span>
-                      </>
-                    ) : (
-                      <>
-                        <Mic size={13} strokeWidth={1.75} />
-                        <span>Diktieren</span>
-                      </>
-                    )}
-                  </button>
-                </div>
+                    <AlertTriangle size={13} strokeWidth={1.75} className="shrink-0" />
+                    <span>{dictationError}</span>
+                  </div>
+                )}
               </header>
 
               {/* Transcript Stream */}
+              <span className="sr-only" aria-live="polite">
+                {copiedId ? "Text in die Zwischenablage kopiert." : ""}
+              </span>
               {history.length === 0 ? (
                 <div className="py-16 text-center space-y-3">
                   <div
-                    className="w-10 h-10 rounded-full mx-auto flex items-center justify-center"
+                    className="w-10 h-10 rounded-[10px] mx-auto flex items-center justify-center"
                     style={{ background: "var(--bg-surface)", border: "1px solid var(--border-hairline)" }}
                   >
                     <Mic size={17} strokeWidth={1.75} style={{ color: "var(--ink-secondary)" }} />
@@ -600,74 +914,67 @@ export function HubApp({
                   </p>
                 </div>
               ) : (
-                <div>
+                <div className="onda-hairline-t">
                   {history.map((entry) => {
-                    const isLifted = entry.id === activeEntryId;
+                    const isSelected = entry.id === activeEntryId;
                     const hasDiff =
                       entry.usedAiCleanup &&
                       entry.rawText.trim() !== entry.cleanedText.trim();
                     const providerTag = entry.cleanupProviderLabel ?? entry.sttProviderLabel;
+                    const entryUndoError = undoError?.id === entry.id ? undoError.msg : null;
 
                     return (
                       <article
                         key={entry.id}
-                        onClick={() => setSelectedEntryId(entry.id)}
-                        className={`transition-colors cursor-pointer ${
-                          isLifted
-                            ? "onda-row-lifted px-5 py-4 my-2"
-                            : "px-2 py-4 onda-hairline-b hover:bg-[var(--bg-surface)]/50"
+                        className={`group px-3 py-4 onda-hairline-b transition-colors ${
+                          isSelected
+                            ? "bg-[var(--bg-surface)]"
+                            : "bg-transparent hover:bg-[var(--bg-surface)]/50"
                         }`}
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-                          <div
-                            className="flex flex-wrap items-center gap-2 text-[12px]"
-                            style={{ color: "var(--ink-tertiary)" }}
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                          <button
+                            type="button"
+                            aria-expanded={isSelected}
+                            onClick={() => setSelectedEntryId(entry.id)}
+                            className="flex flex-wrap items-center gap-1.5 text-[12px] text-left bg-transparent border-0 p-0 cursor-pointer text-[var(--ink-tertiary)] hover:text-[var(--ink-secondary)] transition-colors"
                           >
-                            <span>{formatRelativeTime(entry.createdAt)}</span>
-                            <span>·</span>
+                            <span className="font-mono-num">
+                              {formatRelativeTime(entry.createdAt)}
+                            </span>
+                            <span aria-hidden="true">·</span>
                             <span className="font-mono-num">{entry.totalMs} ms</span>
                             {entry.usedAiCleanup && (
-                              <span
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium"
-                                style={{
-                                  background: entry.revertedToRaw
-                                    ? "var(--bg-raised)"
-                                    : "var(--accent-soft)",
-                                  color: entry.revertedToRaw
-                                    ? "var(--ink-secondary)"
-                                    : "var(--accent)",
-                                }}
-                              >
-                                <Sparkles size={10} strokeWidth={1.75} />
-                                {entry.revertedToRaw
-                                  ? "Rohtext"
-                                  : `KI · ${formatCleanupLabel(entry.cleanupLevel)}`}
-                              </span>
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span
+                                  style={{
+                                    color: entry.revertedToRaw
+                                      ? "var(--ink-secondary)"
+                                      : "var(--accent)",
+                                  }}
+                                >
+                                  {entry.revertedToRaw
+                                    ? "Rohtext"
+                                    : `KI · ${formatCleanupLabel(entry.cleanupLevel)}`}
+                                </span>
+                              </>
                             )}
                             {providerTag && (
-                              <span className="text-[11px]" style={{ color: "var(--ink-tertiary)" }}>
-                                {providerTag}
-                              </span>
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>{providerTag}</span>
+                              </>
                             )}
-                          </div>
+                          </button>
 
                           <div
-                            className="flex items-center gap-1"
-                            onClick={(e) => e.stopPropagation()}
+                            className={`flex items-center gap-1 shrink-0 transition-opacity duration-150 ${
+                              isSelected || copiedId === entry.id
+                                ? "opacity-100"
+                                : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                            }`}
                           >
-                            {hasDiff && (
-                              <button
-                                type="button"
-                                onClick={() => handleUndoAi(entry.id)}
-                                className="onda-btn onda-btn-ghost onda-btn-sm"
-                                title="Zwischen KI-Bereinigung und Rohtranskript wechseln"
-                              >
-                                <RotateCcw size={12} strokeWidth={1.75} />
-                                <span>
-                                  {entry.revertedToRaw ? "KI anwenden" : "KI rückgängig"}
-                                </span>
-                              </button>
-                            )}
                             <button
                               type="button"
                               onClick={() => handleCopy(entry.id, entry.appliedText)}
@@ -692,8 +999,7 @@ export function HubApp({
                             <button
                               type="button"
                               onClick={() => handleDeleteHistory(entry.id)}
-                              className="onda-btn onda-btn-ghost"
-                              style={{ height: "30px", width: "30px", padding: 0 }}
+                              className="onda-row-delete w-7 h-7 p-0 rounded-[6px] flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ink-tertiary)] hover:text-[var(--signal-live)] hover:bg-[var(--signal-live-soft)] transition-[background-color,color,opacity,transform] duration-150 active:scale-[0.98]"
                               aria-label="Eintrag löschen"
                               title="Löschen"
                             >
@@ -702,29 +1008,60 @@ export function HubApp({
                           </div>
                         </div>
 
-                        <p className="text-[14.5px] leading-[1.55] max-w-[70ch] m-0 selectable whitespace-pre-wrap">
+                        <p className="prose-dictation text-[15px] leading-[1.6] max-w-[68ch] m-0 selectable whitespace-pre-wrap">
                           {entry.appliedText}
                         </p>
 
-                        {isLifted && hasDiff && (
-                          <div className="mt-3.5 pt-3 onda-hairline-t space-y-1">
-                            <div
-                              className="flex items-center justify-between text-[11.5px]"
-                              style={{ color: "var(--ink-tertiary)" }}
-                            >
-                              <span>
-                                {entry.revertedToRaw ? "Bereinigte Version" : "Rohtranskript"}
-                              </span>
-                              <span className="font-mono-num">
-                                STT {entry.sttMs} ms · Cleanup {entry.llmMs} ms
-                              </span>
+                        {isSelected && hasDiff && (
+                          <div className="mt-3.5 pt-3 onda-hairline-t space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div
+                                className="flex flex-wrap items-center gap-2 text-[11.5px]"
+                                style={{ color: "var(--ink-tertiary)" }}
+                              >
+                                <span>
+                                  {entry.revertedToRaw ? "Bereinigte Version" : "Rohtranskript"}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono-num">
+                                  STT {entry.sttMs} ms · Cleanup {entry.llmMs} ms
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleUndoAi(entry.id)}
+                                disabled={undoingId === entry.id}
+                                className="onda-btn onda-btn-ghost onda-btn-sm"
+                                title="Zwischen KI-Bereinigung und Rohtranskript wechseln"
+                              >
+                                {undoingId === entry.id ? (
+                                  <Loader2 size={12} strokeWidth={1.75} className="animate-spin" />
+                                ) : entry.revertedToRaw ? (
+                                  <RotateCw size={12} strokeWidth={1.75} />
+                                ) : (
+                                  <RotateCcw size={12} strokeWidth={1.75} />
+                                )}
+                                <span>
+                                  {entry.revertedToRaw ? "KI anwenden" : "Rohtext nutzen"}
+                                </span>
+                              </button>
                             </div>
                             <p
-                              className="text-[12.5px] leading-relaxed max-w-[70ch] m-0 selectable"
-                              style={{ color: "var(--ink-tertiary)" }}
+                              className="text-[13px] leading-relaxed max-w-[68ch] m-0 selectable whitespace-pre-wrap"
+                              style={{ color: "var(--ink-secondary)" }}
                             >
                               {entry.revertedToRaw ? entry.cleanedText : entry.rawText}
                             </p>
+                            {entryUndoError && (
+                              <div
+                                role="alert"
+                                className="text-[12px] flex items-center gap-1.5 pt-1"
+                                style={{ color: "var(--signal-live)" }}
+                              >
+                                <AlertTriangle size={12.5} strokeWidth={1.75} className="shrink-0" />
+                                <span>{entryUndoError}</span>
+                              </div>
+                            )}
                           </div>
                         )}
                       </article>
@@ -733,30 +1070,53 @@ export function HubApp({
                 </div>
               )}
 
-              {/* Quiet Whisper Hotkey Footer */}
+              {/* Anchored Mode-Aware Bottom Hotkey Bar */}
               <footer
-                className="pt-4 text-[12px] flex items-center justify-between"
+                className="mt-auto pt-4 onda-hairline-t text-[12px] flex flex-wrap items-center justify-between gap-2"
                 style={{ color: "var(--ink-tertiary)" }}
               >
                 <span>
-                  Halte <span className="onda-kbd mx-1">{config.hotkey}</span> zum Sprechen oder tippe 2× für Hands-Free.
+                  {config.hotkeyMode === "smart" ? (
+                    <>
+                      <span className="onda-kbd mr-1">{config.hotkey}</span> Halten & loslassen · 2× tippen für Hands-Free
+                    </>
+                  ) : config.hotkeyMode === "pushToTalk" ? (
+                    <>
+                      <span className="onda-kbd mr-1">{config.hotkey}</span> Gedrückt halten & zum Einfügen loslassen
+                    </>
+                  ) : (
+                    <>
+                      <span className="onda-kbd mr-1">{config.hotkey}</span> 1× starten · 1× stoppen
+                    </>
+                  )}
                 </span>
-                <span className="font-mono-num">
+                <button
+                  type="button"
+                  onClick={() => setTab("settings")}
+                  className="text-[12px] bg-transparent border-0 p-0 cursor-pointer text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors"
+                >
                   {config.hotkeyMode === "smart"
-                    ? "Smart · Halten + 2×"
+                    ? "Smart-Modus"
                     : config.hotkeyMode === "pushToTalk"
-                      ? "Push-to-Talk"
-                      : "Toggle"}
-                </span>
+                      ? "Gedrückt halten"
+                      : "Ein/Aus-Taste"}
+                </button>
               </footer>
             </div>
           )}
 
           {/* TAB: WÖRTERBUCH */}
           {tab === "dictionary" && (
-            <div className="space-y-7">
+            <div className="space-y-5">
               <header className="pb-5 onda-hairline-b space-y-1.5">
-                <h1 className="font-editorial text-[36px] leading-[1.08] m-0">Wörterbuch</h1>
+                <div className="flex flex-wrap items-baseline justify-between gap-3">
+                  <h1 className="font-editorial text-[36px] leading-[1.08] tracking-[-0.02em] m-0">
+                    Wörterbuch
+                  </h1>
+                  <span className="text-[12px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
+                    {dictionary.length} {dictionary.length === 1 ? "Begriff" : "Begriffe"}
+                  </span>
+                </div>
                 <p className="text-[13.5px] m-0 max-w-[62ch]" style={{ color: "var(--ink-secondary)" }}>
                   Namen, Marken und Fachbegriffe werden automatisch an Spracherkennung und Bereinigung übergeben.
                 </p>
@@ -769,31 +1129,48 @@ export function HubApp({
                 <input
                   value={newTerm}
                   onChange={(e) => setNewTerm(e.target.value)}
+                  aria-label="Fachbegriff"
                   placeholder="Begriff (z. B. Nyxta, Kubernetes, CUDA)"
-                  className="onda-input flex-1"
+                  className="onda-input flex-[1.3]"
                 />
                 <input
                   value={newHint}
                   onChange={(e) => setNewHint(e.target.value)}
-                  placeholder="Kontext optional (z. B. Produktname)"
+                  aria-label="Hinweis zum Begriff (optional)"
+                  placeholder="Hinweis, optional (z. B. Produktname)"
                   className="onda-input flex-1"
                 />
-                <button type="submit" className="onda-btn onda-btn-primary shrink-0">
+                <button
+                  type="submit"
+                  disabled={!newTerm.trim() || submittingTerm}
+                  className="onda-btn onda-btn-primary shrink-0"
+                >
                   <Plus size={14} strokeWidth={1.75} />
                   <span>Hinzufügen</span>
                 </button>
               </form>
 
               {dictionary.length === 0 ? (
-                <p className="text-[13.5px] py-8 text-center m-0" style={{ color: "var(--ink-tertiary)" }}>
-                  Noch keine eigenen Begriffe hinterlegt.
-                </p>
+                <div className="py-10 onda-hairline-t onda-hairline-b space-y-2">
+                  <div className="text-[14px] font-medium">Noch keine eigenen Begriffe hinterlegt</div>
+                  <p className="text-[13px] m-0 max-w-[58ch]" style={{ color: "var(--ink-secondary)" }}>
+                    Lege seltene Namen, Kürzel oder Fachwörter an, damit Onda sie zuverlässig richtig schreibt — zum Beispiel{" "}
+                    <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
+                      „Nyxta“
+                    </span>{" "}
+                    oder{" "}
+                    <span className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
+                      „CUDA“
+                    </span>
+                    .
+                  </p>
+                </div>
               ) : (
                 <div className="onda-hairline-t">
                   {dictionary.map((item) => (
                     <div
                       key={item.id}
-                      className="py-3.5 px-1 onda-hairline-b flex items-center justify-between gap-4"
+                      className="group py-2.5 px-0 onda-hairline-b flex items-center justify-between gap-4"
                     >
                       <div className="min-w-0">
                         <div className="text-[14px] font-medium">{item.term}</div>
@@ -809,8 +1186,7 @@ export function HubApp({
                           await ondaApi.deleteDictionaryTerm(item.id);
                           await onRefreshAll();
                         }}
-                        className="onda-btn onda-btn-ghost shrink-0"
-                        style={{ height: "30px", width: "30px", padding: 0 }}
+                        className="onda-row-delete w-7 h-7 p-0 rounded-[6px] shrink-0 flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ink-tertiary)] hover:text-[var(--signal-live)] hover:bg-[var(--signal-live-soft)] transition-[background-color,color,opacity,transform] duration-150 active:scale-[0.98]"
                         aria-label={`${item.term} entfernen`}
                         title="Entfernen"
                       >
@@ -825,30 +1201,43 @@ export function HubApp({
 
           {/* TAB: SNIPPETS */}
           {tab === "snippets" && (
-            <div className="space-y-7">
+            <div className="space-y-5">
               <header className="pb-5 onda-hairline-b space-y-1.5">
-                <h1 className="font-editorial text-[36px] leading-[1.08] m-0">Snippets</h1>
+                <div className="flex flex-wrap items-baseline justify-between gap-3">
+                  <h1 className="font-editorial text-[36px] leading-[1.08] tracking-[-0.02em] m-0">
+                    Snippets
+                  </h1>
+                  <span className="text-[12px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
+                    {snippets.length} {snippets.length === 1 ? "Snippet" : "Snippets"}
+                  </span>
+                </div>
                 <p className="text-[13.5px] m-0 max-w-[62ch]" style={{ color: "var(--ink-secondary)" }}>
                   Sprich ein kurzes Triggerwort und Onda setzt den vollständigen Textbaustein ein.
                 </p>
               </header>
 
-              <form onSubmit={handleAddSnippet} className="onda-well p-4 space-y-3">
+              <form onSubmit={handleAddSnippet} className="onda-well p-3 space-y-2.5">
                 <input
                   value={newTrigger}
                   onChange={(e) => setNewTrigger(e.target.value)}
+                  aria-label="Gesprochener Trigger"
                   placeholder="Gesprochener Trigger (z. B. mein calendly)"
                   className="onda-input"
                 />
                 <textarea
                   value={newReplacement}
                   onChange={(e) => setNewReplacement(e.target.value)}
-                  rows={3}
-                  placeholder="Textbaustein, der stattdessen eingefügt wird…"
+                  rows={2}
+                  aria-label="Vollständiger Textbaustein"
+                  placeholder="Vollständiger Textbaustein…"
                   className="onda-input resize-none"
                 />
                 <div className="flex justify-end">
-                  <button type="submit" className="onda-btn onda-btn-primary">
+                  <button
+                    type="submit"
+                    disabled={!newTrigger.trim() || !newReplacement.trim() || submittingSnippet}
+                    className="onda-btn onda-btn-primary"
+                  >
                     <Plus size={14} strokeWidth={1.75} />
                     <span>Snippet speichern</span>
                   </button>
@@ -856,21 +1245,25 @@ export function HubApp({
               </form>
 
               {snippets.length === 0 ? (
-                <p className="text-[13.5px] py-8 text-center m-0" style={{ color: "var(--ink-tertiary)" }}>
-                  Noch keine Sprach-Snippets angelegt.
-                </p>
+                <div className="py-10 onda-hairline-t onda-hairline-b space-y-2">
+                  <div className="text-[14px] font-medium">Noch keine Sprach-Snippets angelegt</div>
+                  <p className="text-[13px] m-0 max-w-[58ch]" style={{ color: "var(--ink-secondary)" }}>
+                    Ersetze wiederkehrende Links, Signaturen oder Vorlagen per Kurzbefehl — zum Beispiel{" "}
+                    <span className="onda-tag onda-tag-accent rounded-[4px] mx-0.5">
+                      „mein calendly“
+                    </span>{" "}
+                    für deinen Buchungslink.
+                  </p>
+                </div>
               ) : (
                 <div className="onda-hairline-t">
                   {snippets.map((s) => (
                     <div
                       key={s.id}
-                      className="py-4 px-1 onda-hairline-b flex items-start justify-between gap-4"
+                      className="group py-3 px-0 onda-hairline-b flex items-start justify-between gap-4"
                     >
                       <div className="space-y-1.5 min-w-0">
-                        <span
-                          className="inline-block px-2 py-0.5 rounded-full text-[11.5px] font-medium"
-                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                        >
+                        <span className="onda-tag onda-tag-accent rounded-[4px] inline-flex items-center px-1.5 py-0.5 text-[11px] font-mono-num font-medium">
                           „{s.trigger}“
                         </span>
                         <p
@@ -886,8 +1279,7 @@ export function HubApp({
                           await ondaApi.deleteSnippet(s.id);
                           await onRefreshAll();
                         }}
-                        className="onda-btn onda-btn-ghost shrink-0"
-                        style={{ height: "30px", width: "30px", padding: 0 }}
+                        className="onda-row-delete w-7 h-7 p-0 rounded-[6px] shrink-0 flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ink-tertiary)] hover:text-[var(--signal-live)] hover:bg-[var(--signal-live-soft)] transition-[background-color,color,opacity,transform] duration-150 active:scale-[0.98]"
                         aria-label={`Snippet ${s.trigger} löschen`}
                         title="Löschen"
                       >
@@ -902,14 +1294,18 @@ export function HubApp({
 
           {/* TAB: MODELLE & ENGINE */}
           {tab === "models" && (
-            <div className="space-y-7">
+            <div className="space-y-5">
               <header className="flex flex-wrap items-end justify-between gap-4 pb-5 onda-hairline-b">
                 <div className="space-y-1.5">
-                  <h1 className="font-editorial text-[36px] leading-[1.08] m-0">
+                  <h1 className="font-editorial text-[36px] leading-[1.08] tracking-[-0.02em] m-0">
                     Modelle & Engine
                   </h1>
-                  <p className="text-[13px] m-0 font-mono-num" style={{ color: "var(--ink-secondary)" }}>
+                  <p className="text-[12.5px] m-0 font-mono-num" style={{ color: "var(--ink-secondary)" }}>
                     {hardware.summaryBadge}
+                    <span className="mx-1.5" style={{ color: "var(--ink-tertiary)" }}>
+                      ·
+                    </span>
+                    {installedModelCount}/{models.length} installiert
                   </p>
                 </div>
                 <button
@@ -928,11 +1324,11 @@ export function HubApp({
               </header>
 
               {/* Quiet Single Inline Engine Telemetry Strip */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 py-4 onda-hairline-b">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 py-3 onda-hairline-b">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2 text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
                     <span
-                      className="w-1.5 h-1.5 rounded-full"
+                      className="w-1.5 h-1.5 rounded-[2px] shrink-0"
                       style={{
                         background:
                           sttProvider === "groq"
@@ -963,7 +1359,7 @@ export function HubApp({
                 <div className="space-y-1">
                   <div className="flex items-center gap-2 text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
                     <span
-                      className="w-1.5 h-1.5 rounded-full"
+                      className="w-1.5 h-1.5 rounded-[2px] shrink-0"
                       style={{
                         background: cleanupReady ? "var(--signal-ok)" : "var(--ink-tertiary)",
                       }}
@@ -993,7 +1389,7 @@ export function HubApp({
                 <div className="space-y-1">
                   <div className="flex items-center gap-2 text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
                     <span
-                      className="w-1.5 h-1.5 rounded-full"
+                      className="w-1.5 h-1.5 rounded-[2px] shrink-0"
                       style={{
                         background: streamingEnabled ? "var(--accent)" : "var(--ink-tertiary)",
                       }}
@@ -1010,110 +1406,46 @@ export function HubApp({
                 </div>
               </div>
 
-              {/* Hairline Model Rows */}
-              <div>
-                {models.map((m) => {
-                  const dl = downloads[m.id];
-                  const isDownloading =
-                    busyModelId === m.id || (dl && dl.status === "downloading");
-                  return (
-                    <div key={m.id} className="py-4 onda-hairline-b space-y-2.5">
-                      <div className="flex items-start justify-between gap-4">
-                        <div className="space-y-1 min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-[14px] font-medium">{m.name}</span>
-                            <span
-                              className="text-[11px] font-mono-num px-1.5 py-0.5 rounded"
-                              style={{
-                                background: "var(--bg-surface)",
-                                color: "var(--ink-tertiary)",
-                              }}
-                            >
-                              {m.kind === "stt" ? "STT" : "LLM"}
-                            </span>
-                            {m.isActive && (
-                              <span
-                                className="text-[11px] font-medium px-2 py-0.5 rounded-full"
-                                style={{
-                                  background: "var(--accent-soft)",
-                                  color: "var(--accent)",
-                                }}
-                              >
-                                Aktiv
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[13px] m-0 max-w-[60ch]" style={{ color: "var(--ink-secondary)" }}>
-                            {m.description}
-                          </p>
-                          <div className="text-[11.5px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
-                            {m.sizeMb >= 1024
-                              ? `${(m.sizeMb / 1024).toFixed(2)} GB`
-                              : `${m.sizeMb} MB`}{" "}
-                            · ab {m.minVramGb} GB VRAM/RAM
-                          </div>
-                        </div>
+              {engineStatus.lastError && (
+                <div
+                  role="alert"
+                  className="px-3.5 py-2.5 rounded-[6px] text-[12.5px] flex items-start gap-2 border"
+                  style={{
+                    background: "var(--signal-live-soft)",
+                    borderColor: "color-mix(in srgb, var(--signal-live) 32%, transparent)",
+                    color: "var(--signal-live)",
+                  }}
+                >
+                  <AlertTriangle size={14} strokeWidth={1.75} className="shrink-0 mt-0.5" />
+                  <span>{engineStatus.lastError}</span>
+                </div>
+              )}
 
-                        <div className="flex items-center gap-2 shrink-0">
-                          {m.isInstalled ? (
-                            <>
-                              {!m.isActive && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleActivateModel(m)}
-                                  className="onda-btn onda-btn-secondary onda-btn-sm"
-                                >
-                                  Aktivieren
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveModel(m.id)}
-                                className="onda-btn onda-btn-ghost"
-                                style={{ height: "30px", width: "30px", padding: 0 }}
-                                aria-label={`${m.name} löschen`}
-                                title="Modell löschen"
-                              >
-                                <Trash2 size={13.5} strokeWidth={1.75} />
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => handleDownloadModel(m.id)}
-                              disabled={Boolean(isDownloading)}
-                              className="onda-btn onda-btn-primary onda-btn-sm"
-                            >
-                              <Download size={13} strokeWidth={1.75} />
-                              <span>{isDownloading ? "Lädt…" : "Laden"}</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
+              {/* Grouped Model Sections */}
+              <div className="space-y-6">
+                <section className="space-y-1.5">
+                  <div className="flex items-baseline justify-between">
+                    <h2 className="text-[16px] leading-[1.3] font-semibold tracking-[-0.01em] m-0">
+                      Spracherkennung
+                    </h2>
+                    <span className="text-[11.5px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
+                      {sttModels.filter((m) => m.isInstalled).length}/{sttModels.length} installiert
+                    </span>
+                  </div>
+                  <div className="onda-hairline-t">{sttModels.map(renderModelRow)}</div>
+                </section>
 
-                      {dl && dl.status === "downloading" && (
-                        <div className="space-y-1.5 pt-1">
-                          <div
-                            className="flex justify-between text-[11.5px] font-mono-num"
-                            style={{ color: "var(--ink-secondary)" }}
-                          >
-                            <span>{dl.percent.toFixed(0)} %</span>
-                            <span>{dl.speedMbS.toFixed(1)} MB/s</span>
-                          </div>
-                          <div
-                            className="h-1 rounded-full overflow-hidden"
-                            style={{ background: "var(--bg-raised)" }}
-                          >
-                            <div
-                              className="h-full rounded-full transition-all duration-150"
-                              style={{ width: `${dl.percent}%`, background: "var(--accent)" }}
-                            />
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                <section className="space-y-1.5">
+                  <div className="flex items-baseline justify-between">
+                    <h2 className="text-[16px] leading-[1.3] font-semibold tracking-[-0.01em] m-0">
+                      KI-Bereinigung
+                    </h2>
+                    <span className="text-[11.5px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
+                      {llmModels.filter((m) => m.isInstalled).length}/{llmModels.length} installiert
+                    </span>
+                  </div>
+                  <div className="onda-hairline-t">{llmModels.map(renderModelRow)}</div>
+                </section>
               </div>
             </div>
           )}
@@ -1122,418 +1454,602 @@ export function HubApp({
           {tab === "settings" && (
             <div className="space-y-8">
               <header className="pb-5 onda-hairline-b space-y-1.5">
-                <h1 className="font-editorial text-[36px] leading-[1.08] m-0">Einstellungen</h1>
+                <h1 className="font-editorial text-[36px] leading-[1.08] tracking-[-0.02em] m-0">
+                  Einstellungen
+                </h1>
                 <p className="text-[13.5px] m-0" style={{ color: "var(--ink-secondary)" }}>
-                  Steuere Speed-Provider, Hotkey, Mikrofon und Systemverhalten.
+                  Provider, Hotkey, Mikrofon und Systemverhalten.
                 </p>
               </header>
 
-              {/* Section: Speed & Provider */}
+              {/* Section: Transkription (STT) */}
               <section className="space-y-2">
-                <h2 className="text-[14px] font-medium m-0 pb-2">Speed & Provider</h2>
+                <h2 className="text-[16px] leading-[1.3] font-semibold tracking-[-0.01em] m-0 pb-2">
+                  Transkription (STT)
+                </h2>
                 <div className="onda-hairline-t">
                   <SettingRow
                     title="Spracherkennung (STT)"
                     description="Lokal auf deiner GPU oder über Groq Cloud ohne VRAM-Verbrauch."
+                    isLabelForControl
                   >
-                    <select
-                      value={sttProvider}
-                      onChange={(e) =>
-                        onConfigChange({
-                          ...config,
-                          sttProvider: e.target.value as SttProvider,
-                        })
-                      }
-                      className="onda-input"
-                      style={{ width: "220px" }}
-                    >
-                      <option value="local">Lokal (Whisper.cpp)</option>
-                      <option value="groq">Groq Cloud (0 MB VRAM)</option>
-                    </select>
+                    {({ labelId, controlId }) => (
+                      <select
+                        id={controlId}
+                        aria-labelledby={labelId}
+                        value={sttProvider}
+                        onChange={(e) =>
+                          onConfigChange({
+                            ...config,
+                            sttProvider: e.target.value as SttProvider,
+                          })
+                        }
+                        className="onda-input"
+                        style={{ width: "220px" }}
+                      >
+                        <option value="local">Lokal (Whisper.cpp)</option>
+                        <option value="groq">Groq Cloud (0 MB VRAM)</option>
+                      </select>
+                    )}
                   </SettingRow>
 
                   {sttProvider === "groq" && (
-                    <div className="py-4 onda-hairline-b space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <div className="text-[13.5px] font-medium">Groq API-Key</div>
-                          <div className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                            Für whisper-large-v3-turbo über die Groq Audio API.
+                    <div className="py-3 onda-hairline-b">
+                      <div className="onda-well p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[13.5px] font-medium">Groq Zugangsdaten</div>
+                            <div className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+                              Für whisper-large-v3-turbo über die Groq Audio API.
+                            </div>
                           </div>
+                          <button
+                            type="button"
+                            onClick={handleTestGroq}
+                            disabled={testingGroq}
+                            className="onda-btn onda-btn-secondary onda-btn-sm"
+                          >
+                            {testingGroq ? (
+                              <Loader2 size={12.5} strokeWidth={1.75} className="animate-spin" />
+                            ) : (
+                              <Zap size={12.5} strokeWidth={1.75} />
+                            )}
+                            <span>Key prüfen</span>
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={handleTestGroq}
-                          disabled={testingGroq}
-                          className="onda-btn onda-btn-secondary onda-btn-sm"
-                        >
-                          {testingGroq ? (
-                            <Loader2 size={12.5} strokeWidth={1.75} className="animate-spin" />
-                          ) : (
-                            <Zap size={12.5} strokeWidth={1.75} />
+
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor={groqKeyId}
+                            className="block text-[12px] font-medium"
+                            style={{ color: "var(--ink-secondary)" }}
+                          >
+                            Groq API-Key
+                          </label>
+                          <input
+                            id={groqKeyId}
+                            type="password"
+                            value={groqApiKey}
+                            onChange={(e) => {
+                              setGroqTestResult(null);
+                              onConfigChange({ ...config, groqApiKey: e.target.value });
+                            }}
+                            placeholder="gsk_…"
+                            className="onda-input"
+                            autoComplete="off"
+                          />
+                        </div>
+
+                        <div aria-live="polite">
+                          {groqTestResult && (
+                            <div
+                              className="text-[12px] flex items-center gap-1.5"
+                              style={{
+                                color: groqTestResult.ok
+                                  ? "var(--signal-ok)"
+                                  : "var(--signal-live)",
+                              }}
+                            >
+                              {groqTestResult.ok ? (
+                                <Check size={13} strokeWidth={1.75} className="shrink-0" />
+                              ) : (
+                                <AlertTriangle size={13} strokeWidth={1.75} className="shrink-0" />
+                              )}
+                              <span>{groqTestResult.msg}</span>
+                            </div>
                           )}
-                          <span>Verbindung testen</span>
-                        </button>
+                        </div>
                       </div>
-                      <input
-                        type="password"
-                        value={groqApiKey}
-                        onChange={(e) => {
-                          setGroqTestResult(null);
-                          onConfigChange({ ...config, groqApiKey: e.target.value });
-                        }}
-                        placeholder="gsk_…"
-                        className="onda-input"
-                        autoComplete="off"
-                      />
-                      {groqTestResult && (
-                        <div
-                          className="text-[12px] flex items-center gap-1.5"
-                          style={{
-                            color: groqTestResult.ok ? "var(--signal-ok)" : "var(--signal-live)",
-                          }}
-                        >
-                          {groqTestResult.ok ? (
-                            <Check size={13} strokeWidth={1.75} />
-                          ) : (
-                            <AlertTriangle size={13} strokeWidth={1.75} />
-                          )}
-                          <span>{groqTestResult.msg}</span>
-                        </div>
-                      )}
                     </div>
                   )}
+                </div>
+              </section>
 
+              {/* Section: KI-Bereinigung (Cleanup) */}
+              <section className="space-y-2">
+                <h2 className="text-[16px] leading-[1.3] font-semibold tracking-[-0.01em] m-0 pb-2">
+                  KI-Bereinigung (Cleanup)
+                </h2>
+                <div className="onda-hairline-t">
                   <SettingRow
-                    title="KI-Bereinigung (Cleanup)"
+                    title="Bereinigungs-Provider"
                     description="OpenRouter für geringste Latenz, lokales Qwen3 oder 0-ms Rust Instant."
+                    isLabelForControl
                   >
-                    <select
-                      value={cleanupProvider}
-                      onChange={(e) => {
-                        const nextProvider = e.target.value as CleanupProvider;
-                        onConfigChange({
-                          ...config,
-                          cleanupProvider: nextProvider,
-                          enableAiCleanup: nextProvider !== "instant" || config.cleanupLevel !== "raw",
-                        });
-                      }}
-                      className="onda-input"
-                      style={{ width: "220px" }}
-                    >
-                      <option value="openrouter">OpenRouter (Schnell)</option>
-                      <option value="local">Lokal (Qwen3 · Zero-Cloud)</option>
-                      <option value="instant">Rust Instant (0 ms)</option>
-                    </select>
+                    {({ labelId, controlId }) => (
+                      <select
+                        id={controlId}
+                        aria-labelledby={labelId}
+                        value={cleanupProvider}
+                        onChange={(e) => {
+                          const nextProvider = e.target.value as CleanupProvider;
+                          onConfigChange({
+                            ...config,
+                            cleanupProvider: nextProvider,
+                            enableAiCleanup:
+                              nextProvider !== "instant" || config.cleanupLevel !== "raw",
+                          });
+                        }}
+                        className="onda-input"
+                        style={{ width: "220px" }}
+                      >
+                        <option value="openrouter">OpenRouter (Schnell)</option>
+                        <option value="local">Lokal (Qwen3 · Zero-Cloud)</option>
+                        <option value="instant">Rust Instant (0 ms)</option>
+                      </select>
+                    )}
                   </SettingRow>
 
                   {cleanupProvider === "openrouter" && (
-                    <div className="py-4 onda-hairline-b space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <div className="text-[13.5px] font-medium">OpenRouter API & Modell</div>
-                          <div className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                            Bereinigt Füllwörter, Selbstkorrekturen und Zeichensetzung in ~150 ms.
+                    <div className="py-3 onda-hairline-b">
+                      <div className="onda-well p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[13.5px] font-medium">OpenRouter API & Modell</div>
+                            <div className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+                              Bereinigt Füllwörter, Selbstkorrekturen und Zeichensetzung in ~150 ms.
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleTestOpenRouter}
+                            disabled={testingOr}
+                            className="onda-btn onda-btn-secondary onda-btn-sm"
+                          >
+                            {testingOr ? (
+                              <Loader2 size={12.5} strokeWidth={1.75} className="animate-spin" />
+                            ) : (
+                              <Zap size={12.5} strokeWidth={1.75} />
+                            )}
+                            <span>Key prüfen</span>
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="space-y-1.5">
+                            <label
+                              htmlFor={openrouterKeyId}
+                              className="block text-[12px] font-medium"
+                              style={{ color: "var(--ink-secondary)" }}
+                            >
+                              OpenRouter API-Key
+                            </label>
+                            <input
+                              id={openrouterKeyId}
+                              type="password"
+                              value={openrouterApiKey}
+                              onChange={(e) => {
+                                setOrTestResult(null);
+                                onConfigChange({ ...config, openrouterApiKey: e.target.value });
+                              }}
+                              placeholder="sk-or-v1-…"
+                              className="onda-input"
+                              autoComplete="off"
+                            />
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <label
+                              htmlFor={openrouterModelId}
+                              className="block text-[12px] font-medium"
+                              style={{ color: "var(--ink-secondary)" }}
+                            >
+                              Modell
+                            </label>
+                            <select
+                              id={openrouterModelId}
+                              value={customModelMode ? "__custom__" : openrouterModel}
+                              onChange={(e) => {
+                                setOrTestResult(null);
+                                if (e.target.value === "__custom__") {
+                                  setCustomModelMode(true);
+                                } else {
+                                  setCustomModelMode(false);
+                                  onConfigChange({ ...config, openrouterModel: e.target.value });
+                                }
+                              }}
+                              className="onda-input"
+                            >
+                              {OPENROUTER_PRESETS.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.label}
+                                </option>
+                              ))}
+                              <option value="__custom__">Benutzerdefiniertes Modell…</option>
+                            </select>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={handleTestOpenRouter}
-                          disabled={testingOr}
-                          className="onda-btn onda-btn-secondary onda-btn-sm"
-                        >
-                          {testingOr ? (
-                            <Loader2 size={12.5} strokeWidth={1.75} className="animate-spin" />
-                          ) : (
-                            <Zap size={12.5} strokeWidth={1.75} />
+
+                        {customModelMode && (
+                          <div className="space-y-1.5">
+                            <label
+                              htmlFor={openrouterCustomModelId}
+                              className="block text-[12px] font-medium"
+                              style={{ color: "var(--ink-secondary)" }}
+                            >
+                              Benutzerdefinierte Modell-ID
+                            </label>
+                            <input
+                              id={openrouterCustomModelId}
+                              value={openrouterModel}
+                              onChange={(e) => {
+                                setOrTestResult(null);
+                                onConfigChange({ ...config, openrouterModel: e.target.value });
+                              }}
+                              placeholder="z. B. meta-llama/llama-4-scout"
+                              className="onda-input font-mono-num"
+                            />
+                          </div>
+                        )}
+
+                        <div aria-live="polite">
+                          {orTestResult && (
+                            <div
+                              className="text-[12px] flex items-center gap-1.5"
+                              style={{
+                                color: orTestResult.ok ? "var(--signal-ok)" : "var(--signal-live)",
+                              }}
+                            >
+                              {orTestResult.ok ? (
+                                <Check size={13} strokeWidth={1.75} className="shrink-0" />
+                              ) : (
+                                <AlertTriangle size={13} strokeWidth={1.75} className="shrink-0" />
+                              )}
+                              <span>{orTestResult.msg}</span>
+                            </div>
                           )}
-                          <span>Verbindung testen</span>
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <input
-                          type="password"
-                          value={openrouterApiKey}
-                          onChange={(e) => {
-                            setOrTestResult(null);
-                            onConfigChange({ ...config, openrouterApiKey: e.target.value });
-                          }}
-                          placeholder="sk-or-v1-…"
-                          className="onda-input"
-                          autoComplete="off"
-                        />
-                        <select
-                          value={customModelMode ? "__custom__" : openrouterModel}
-                          onChange={(e) => {
-                            setOrTestResult(null);
-                            if (e.target.value === "__custom__") {
-                              setCustomModelMode(true);
-                            } else {
-                              setCustomModelMode(false);
-                              onConfigChange({ ...config, openrouterModel: e.target.value });
-                            }
-                          }}
-                          className="onda-input"
-                          aria-label="OpenRouter Modell"
-                        >
-                          {OPENROUTER_PRESETS.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.label}
-                            </option>
-                          ))}
-                          <option value="__custom__">Benutzerdefiniertes Modell…</option>
-                        </select>
-                      </div>
-
-                      {customModelMode && (
-                        <input
-                          value={openrouterModel}
-                          onChange={(e) => {
-                            setOrTestResult(null);
-                            onConfigChange({ ...config, openrouterModel: e.target.value });
-                          }}
-                          placeholder="z. B. meta-llama/llama-4-scout"
-                          className="onda-input font-mono-num"
-                        />
-                      )}
-
-                      {orTestResult && (
-                        <div
-                          className="text-[12px] flex items-center gap-1.5"
-                          style={{
-                            color: orTestResult.ok ? "var(--signal-ok)" : "var(--signal-live)",
-                          }}
-                        >
-                          {orTestResult.ok ? (
-                            <Check size={13} strokeWidth={1.75} />
-                          ) : (
-                            <AlertTriangle size={13} strokeWidth={1.75} />
-                          )}
-                          <span>{orTestResult.msg}</span>
                         </div>
-                      )}
+                      </div>
                     </div>
                   )}
+                </div>
+              </section>
+
+              {/* Section: Latenz & Speicher */}
+              <section className="space-y-2">
+                <h2 className="text-[16px] leading-[1.3] font-semibold tracking-[-0.01em] m-0 pb-2">
+                  Latenz & Speicher
+                </h2>
+                <div className="onda-hairline-t">
+                  <SettingRow
+                    title="GPU-Beschleunigung"
+                    description="CUDA für NVIDIA, Vulkan für AMD/Intel, Metal für Apple Silicon."
+                    isLabelForControl
+                  >
+                    {({ labelId, controlId }) => (
+                      <select
+                        id={controlId}
+                        aria-labelledby={labelId}
+                        value={config.gpuBackend}
+                        onChange={(e) =>
+                          onConfigChange({ ...config, gpuBackend: e.target.value as GpuBackend })
+                        }
+                        className="onda-input"
+                        style={{ width: "210px" }}
+                      >
+                        <option value="cuda">NVIDIA CUDA</option>
+                        <option value="vulkan">Vulkan (AMD / NVIDIA)</option>
+                        <option value="metal">Apple Metal (Mac)</option>
+                        <option value="cpu">Nur CPU</option>
+                      </select>
+                    )}
+                  </SettingRow>
 
                   <SettingRow
                     title="Streaming-Verarbeitung"
-                    description="Startet die Verarbeitung noch während langer Diktate für niedrigere gefühlte Latenz."
+                    description="Transkribiert lange Diktate schon während des Sprechens."
                   >
-                    <Toggle
-                      checked={streamingEnabled}
-                      onChange={(v) => onConfigChange({ ...config, streamingEnabled: v })}
-                    />
+                    {({ labelId }) => (
+                      <Toggle
+                        ariaLabelledBy={labelId}
+                        checked={streamingEnabled}
+                        onChange={(v) => onConfigChange({ ...config, streamingEnabled: v })}
+                      />
+                    )}
                   </SettingRow>
 
                   <SettingRow
                     title="VRAM Idle Auto-Unload"
-                    description="Gibt lokalen Grafikspeicher automatisch frei, wenn Onda nicht genutzt wird."
+                    description={
+                      usesLocalEngine
+                        ? "Gibt lokalen Grafikspeicher automatisch frei, wenn Onda nicht genutzt wird."
+                        : "Nur relevant bei lokaler Spracherkennung oder lokaler KI-Bereinigung."
+                    }
+                    disabled={!usesLocalEngine}
+                    isLabelForControl
                   >
-                    <select
-                      value={idleUnloadMinutes}
-                      onChange={(e) =>
-                        onConfigChange({
-                          ...config,
-                          idleUnloadMinutes: Number(e.target.value),
-                        })
-                      }
-                      className="onda-input"
-                      style={{ width: "160px" }}
-                    >
-                      {UNLOAD_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
+                    {({ labelId, controlId }) => (
+                      <select
+                        id={controlId}
+                        aria-labelledby={labelId}
+                        disabled={!usesLocalEngine}
+                        value={idleUnloadMinutes}
+                        onChange={(e) =>
+                          onConfigChange({
+                            ...config,
+                            idleUnloadMinutes: Number(e.target.value),
+                          })
+                        }
+                        className="onda-input disabled:opacity-50 disabled:cursor-not-allowed"
+                        style={{ width: "160px" }}
+                      >
+                        {UNLOAD_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </SettingRow>
                 </div>
               </section>
 
               {/* Section: Eingabe & System */}
               <section className="space-y-2">
-                <h2 className="text-[14px] font-medium m-0 pb-2">Eingabe & System</h2>
+                <h2 className="text-[16px] leading-[1.3] font-semibold tracking-[-0.01em] m-0 pb-2">
+                  Eingabe & System
+                </h2>
                 <div className="onda-hairline-t">
                   <SettingRow
                     title="Globaler Diktier-Hotkey"
                     description="Systemweite Tastenkombination für alle Apps."
+                    isLabelForControl
                   >
-                    <select
-                      value={config.hotkey}
-                      onChange={(e) => onConfigChange({ ...config, hotkey: e.target.value })}
-                      className="onda-input"
-                      style={{ width: "190px" }}
-                    >
-                      <option value="Alt+Space">Alt + Space</option>
-                      <option value="Ctrl+Shift+Space">Ctrl + Shift + Space</option>
-                      <option value="Alt+Shift+D">Alt + Shift + D</option>
-                      <option value="F9">F9</option>
-                      <option value="F8">F8</option>
-                    </select>
+                    {({ labelId, controlId }) => (
+                      <div className="flex items-center gap-2">
+                        <span className="onda-kbd" aria-hidden="true">
+                          {config.hotkey}
+                        </span>
+                        <select
+                          id={controlId}
+                          aria-labelledby={labelId}
+                          value={config.hotkey}
+                          onChange={(e) => onConfigChange({ ...config, hotkey: e.target.value })}
+                          className="onda-input"
+                          style={{ width: "190px" }}
+                        >
+                          <option value="Alt+Space">Alt + Space</option>
+                          <option value="Ctrl+Shift+Space">Ctrl + Shift + Space</option>
+                          <option value="Alt+Shift+D">Alt + Shift + D</option>
+                          <option value="F9">F9</option>
+                          <option value="F8">F8</option>
+                        </select>
+                      </div>
+                    )}
                   </SettingRow>
 
                   <SettingRow
                     title="Auslösemodus"
-                    description="Smart: Gedrückt halten & loslassen, oder 2× tippen für Hands-Free (1× zum Stoppen)."
+                    description={activeHotkeyModeMeta.hint}
                   >
-                    <select
-                      value={config.hotkeyMode}
-                      onChange={(e) =>
-                        onConfigChange({ ...config, hotkeyMode: e.target.value as HotkeyMode })
-                      }
-                      className="onda-input"
-                      style={{ width: "220px" }}
-                    >
-                      <option value="smart">Smart (Halten + 2× Hands-Free)</option>
-                      <option value="pushToTalk">Nur Push-to-Talk (Halten)</option>
-                      <option value="toggle">Nur Toggle (Ein/Aus)</option>
-                    </select>
-                  </SettingRow>
-
-                  <SettingRow title="Mikrofon" description="Bevorzugtes Eingabegerät für Aufnahmen.">
-                    <select
-                      value={config.microphoneName ?? ""}
-                      onChange={(e) =>
-                        onConfigChange({
-                          ...config,
-                          microphoneName: e.target.value || null,
-                        })
-                      }
-                      className="onda-input"
-                      style={{ width: "220px" }}
-                    >
-                      <option value="">System-Standard</option>
-                      {microphones.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
+                    {({ labelId }) => (
+                      <div
+                        className="onda-segmented h-8 inline-flex items-center p-[2px] rounded-[6px] bg-[var(--bg-well)] border border-[var(--border-hairline)]"
+                        role="group"
+                        aria-labelledby={labelId}
+                      >
+                        {HOTKEY_MODE_OPTIONS.map((opt) => {
+                          const active = config.hotkeyMode === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              aria-pressed={active}
+                              data-active={active ? "true" : "false"}
+                              onClick={() =>
+                                onConfigChange({ ...config, hotkeyMode: opt.value })
+                              }
+                              className={`onda-segmented-btn px-3 h-[26px] rounded-[4px] text-[12px] font-medium border-0 cursor-pointer transition-[background-color,color,transform] duration-150 active:scale-[0.98] ${
+                                active
+                                  ? "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
+                                  : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-secondary)]"
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </SettingRow>
 
                   <SettingRow
-                    title="GPU-Beschleunigung"
-                    description="CUDA für NVIDIA, Vulkan für AMD/Intel, Metal für Apple Silicon."
+                    title="Mikrofon"
+                    description="Bevorzugtes Eingabegerät für Aufnahmen."
+                    isLabelForControl
                   >
-                    <select
-                      value={config.gpuBackend}
-                      onChange={(e) =>
-                        onConfigChange({ ...config, gpuBackend: e.target.value as GpuBackend })
-                      }
-                      className="onda-input"
-                      style={{ width: "190px" }}
-                    >
-                      <option value="cuda">NVIDIA CUDA</option>
-                      <option value="vulkan">Vulkan (AMD / NVIDIA)</option>
-                      <option value="metal">Apple Metal (Mac)</option>
-                      <option value="cpu">Nur CPU</option>
-                    </select>
+                    {({ labelId, controlId }) => (
+                      <select
+                        id={controlId}
+                        aria-labelledby={labelId}
+                        value={config.microphoneName ?? ""}
+                        onChange={(e) =>
+                          onConfigChange({
+                            ...config,
+                            microphoneName: e.target.value || null,
+                          })
+                        }
+                        className="onda-input"
+                        style={{ width: "220px" }}
+                      >
+                        <option value="">System-Standard</option>
+                        {microphones.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </SettingRow>
 
                   <SettingRow
                     title="Automatisch einfügen"
                     description="Fügt den fertigen Text direkt in das aktive Textfeld ein."
                   >
-                    <Toggle
-                      checked={config.autoPaste}
-                      onChange={(v) => onConfigChange({ ...config, autoPaste: v })}
-                    />
+                    {({ labelId }) => (
+                      <Toggle
+                        ariaLabelledBy={labelId}
+                        checked={config.autoPaste}
+                        onChange={(v) => onConfigChange({ ...config, autoPaste: v })}
+                      />
+                    )}
                   </SettingRow>
 
                   <SettingRow
                     title="Zwischenablage wiederherstellen"
                     description="Sichert deine vorherige Zwischenablage nach dem Einfügen."
                   >
-                    <Toggle
-                      checked={config.restoreClipboard}
-                      onChange={(v) => onConfigChange({ ...config, restoreClipboard: v })}
-                    />
+                    {({ labelId }) => (
+                      <Toggle
+                        ariaLabelledBy={labelId}
+                        checked={config.restoreClipboard}
+                        onChange={(v) => onConfigChange({ ...config, restoreClipboard: v })}
+                      />
+                    )}
                   </SettingRow>
 
                   <SettingRow
                     title="Sound-Feedback"
                     description="Dezenter Studio-Ton beim Starten, Hands-Free-Einrasten und Einfügen."
+                    hint={
+                      <div
+                        className="text-[11.5px] font-mono-num mt-1"
+                        style={{ color: "var(--ink-tertiary)" }}
+                      >
+                        Start · Hands-Free · Einfügen
+                      </div>
+                    }
                   >
-                    <Toggle
-                      checked={config.soundFeedback ?? true}
-                      onChange={(v) => onConfigChange({ ...config, soundFeedback: v })}
-                    />
+                    {({ labelId }) => (
+                      <Toggle
+                        ariaLabelledBy={labelId}
+                        checked={config.soundFeedback ?? true}
+                        onChange={(v) => onConfigChange({ ...config, soundFeedback: v })}
+                      />
+                    )}
                   </SettingRow>
 
                   <SettingRow
                     title="Floating Pill anzeigen"
                     description="Schwebende Live-Waveform am unteren Bildschirmrand."
                   >
-                    <Toggle
-                      checked={config.showPill}
-                      onChange={(v) => onConfigChange({ ...config, showPill: v })}
-                    />
+                    {({ labelId }) => (
+                      <Toggle
+                        ariaLabelledBy={labelId}
+                        checked={config.showPill}
+                        onChange={(v) => onConfigChange({ ...config, showPill: v })}
+                      />
+                    )}
                   </SettingRow>
 
                   <SettingRow
                     title="Mit System starten"
                     description="Startet Onda beim Login automatisch im Hintergrund."
                   >
-                    <Toggle
-                      checked={config.launchAtLogin}
-                      onChange={(v) => onConfigChange({ ...config, launchAtLogin: v })}
-                    />
+                    {({ labelId }) => (
+                      <Toggle
+                        ariaLabelledBy={labelId}
+                        checked={config.launchAtLogin}
+                        onChange={(v) => onConfigChange({ ...config, launchAtLogin: v })}
+                      />
+                    )}
                   </SettingRow>
+                </div>
+              </section>
 
-                  {/* App-Updates Hairline Row */}
+              {/* Section: App & Updates */}
+              <section className="space-y-2">
+                <h2 className="text-[16px] leading-[1.3] font-semibold tracking-[-0.01em] m-0 pb-2">
+                  App & Updates
+                </h2>
+                <div className="onda-hairline-t">
                   {(() => {
                     const appUpdateDl = downloads["app-update"];
                     const isDownloadingUpdate =
                       installingUpdate ||
                       appUpdateDl?.status === "downloading" ||
                       appUpdateDl?.status === "extracting";
+                    const isUpdateInstalled = appUpdateDl?.status === "done";
                     const canDirectInstall = Boolean(
                       updateInfo?.downloadUrl && updateInfo?.assetName,
                     );
-                    const currentVer = updateInfo?.currentVersion ?? "0.1.0";
+                    const releaseUrl = updateInfo?.releasePageUrl || GITHUB_RELEASES_URL;
+                    const errMessage = updateError ?? appUpdateDl?.error ?? null;
+                    const updateRatio = appUpdateDl
+                      ? Math.min(100, Math.max(0, appUpdateDl.percent)) / 100
+                      : 0;
 
                     return (
-                      <div className="py-4 onda-hairline-b space-y-3">
+                      <div className="py-4 onda-hairline-b space-y-3.5">
                         <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-4">
-                          <div className="min-w-0">
+                          <div className="min-w-0 space-y-0.5">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-[13.5px] font-medium">App-Updates</span>
+                              <span className="text-[13.5px] font-medium">Onda Version</span>
                               <span
-                                className="font-mono-num text-[11.5px]"
+                                className="font-mono-num text-[12px]"
                                 style={{ color: "var(--ink-tertiary)" }}
                               >
-                                v{currentVer}
+                                {updateInfo?.currentVersion
+                                  ? `v${updateInfo.currentVersion}`
+                                  : "—"}
                               </span>
-                              {updateInfo && (
-                                <span
-                                  className="text-[11px] font-medium px-2 py-0.5 rounded-full"
-                                  style={{
-                                    background: updateInfo.updateAvailable
-                                      ? "var(--accent-soft)"
-                                      : "var(--signal-ok-soft)",
-                                    color: updateInfo.updateAvailable
-                                      ? "var(--accent)"
-                                      : "var(--signal-ok)",
-                                  }}
-                                >
-                                  {updateInfo.updateAvailable
-                                    ? `v${updateInfo.latestVersion} verfügbar`
-                                    : "Aktuell"}
+                              {updateInfo ? (
+                                updateInfo.updateAvailable ? (
+                                  <span className="onda-tag onda-tag-accent rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-mono-num font-medium">
+                                    v{updateInfo.latestVersion} verfügbar
+                                  </span>
+                                ) : (
+                                  <span
+                                    className="onda-tag rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-mono-num font-medium"
+                                    style={{
+                                      background: "var(--signal-ok-soft)",
+                                      borderColor:
+                                        "color-mix(in srgb, var(--signal-ok) 30%, transparent)",
+                                      color: "var(--signal-ok)",
+                                    }}
+                                  >
+                                    Aktuell
+                                  </span>
+                                )
+                              ) : (
+                                <span className="onda-tag rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-mono-num font-medium">
+                                  Noch nicht geprüft
                                 </span>
                               )}
                             </div>
                             <div
-                              className="text-[12.5px] mt-0.5"
+                              className="text-[12.5px]"
                               style={{ color: "var(--ink-secondary)" }}
                             >
-                              {updateInfo?.updateAvailable
-                                ? "Neue Version bereit zum Herunterladen und Installieren."
-                                : "Prüfe manuell auf neue Onda-Releases."}
+                              {isUpdateInstalled
+                                ? "Das Update wurde heruntergeladen und der Installer gestartet."
+                                : updateInfo?.updateAvailable
+                                  ? "Neue Version bereit zum Herunterladen und Installieren."
+                                  : "Prüfe auf neue Onda-Releases auf GitHub."}
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-2 shrink-0">
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
                             <button
                               type="button"
                               onClick={onCheckForUpdates}
@@ -1545,78 +2061,128 @@ export function HubApp({
                               ) : (
                                 <RefreshCw size={12.5} strokeWidth={1.75} />
                               )}
-                              <span>Nach Updates suchen</span>
+                              <span>Updates prüfen</span>
                             </button>
 
-                            {updateInfo?.updateAvailable && (
-                              <button
-                                type="button"
-                                onClick={onInstallUpdate}
-                                disabled={isDownloadingUpdate}
-                                className="onda-btn onda-btn-primary onda-btn-sm"
+                            {updateInfo?.updateAvailable && isUpdateInstalled && (
+                              <span
+                                className="onda-tag rounded-[4px] px-2 py-1 text-[11.5px] font-medium inline-flex items-center gap-1.5"
+                                style={{
+                                  background: "var(--signal-ok-soft)",
+                                  borderColor:
+                                    "color-mix(in srgb, var(--signal-ok) 30%, transparent)",
+                                  color: "var(--signal-ok)",
+                                }}
                               >
-                                {isDownloadingUpdate ? (
+                                <Check size={12} strokeWidth={2} />
+                                <span>Installer gestartet – Schritten folgen</span>
+                              </span>
+                            )}
+
+                            {updateInfo?.updateAvailable && !isUpdateInstalled && (
+                              <>
+                                {canDirectInstall ? (
                                   <>
-                                    <Loader2
-                                      size={12.5}
-                                      strokeWidth={1.75}
-                                      className="animate-spin"
-                                    />
-                                    <span>Lädt…</span>
-                                  </>
-                                ) : canDirectInstall ? (
-                                  <>
-                                    <Download size={12.5} strokeWidth={1.75} />
-                                    <span>Jetzt aktualisieren</span>
+                                    <button
+                                      type="button"
+                                      onClick={onInstallUpdate}
+                                      disabled={isDownloadingUpdate}
+                                      className="onda-btn onda-btn-primary onda-btn-sm"
+                                    >
+                                      {isDownloadingUpdate ? (
+                                        <>
+                                          <Loader2
+                                            size={12.5}
+                                            strokeWidth={1.75}
+                                            className="animate-spin"
+                                          />
+                                          <span>Lädt…</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Download size={12.5} strokeWidth={1.75} />
+                                          <span>Update installieren</span>
+                                        </>
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openExternalUrl(releaseUrl)}
+                                      className="onda-btn onda-btn-ghost onda-btn-sm"
+                                    >
+                                      <ExternalLink size={12.5} strokeWidth={1.75} />
+                                      <span>Auf GitHub laden</span>
+                                    </button>
                                   </>
                                 ) : (
-                                  <>
+                                  <button
+                                    type="button"
+                                    onClick={onInstallUpdate}
+                                    className="onda-btn onda-btn-primary onda-btn-sm"
+                                  >
                                     <ExternalLink size={12.5} strokeWidth={1.75} />
-                                    <span>Release öffnen</span>
-                                  </>
+                                    <span>Auf GitHub laden</span>
+                                  </button>
                                 )}
-                              </button>
+                              </>
                             )}
                           </div>
                         </div>
 
                         {updateInfo?.updateAvailable && updateInfo.releaseNotes.trim() && (
-                          <p
-                            className="text-[12px] leading-relaxed max-w-[66ch] m-0 line-clamp-3 whitespace-pre-line"
-                            style={{ color: "var(--ink-tertiary)" }}
-                          >
-                            {updateInfo.releaseNotes.trim()}
-                          </p>
+                          <div className="onda-well p-3.5 space-y-2.5">
+                            <p
+                              className="text-[12.5px] leading-relaxed max-w-[66ch] m-0 whitespace-pre-line selectable"
+                              style={{ color: "var(--ink-secondary)" }}
+                            >
+                              {updateInfo.releaseNotes.trim()}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => openExternalUrl(releaseUrl)}
+                              className="inline-flex items-center gap-1.5 text-[12px] font-medium bg-transparent border-0 p-0 cursor-pointer text-[var(--accent)] hover:underline"
+                            >
+                              <span>Vollständiges Release auf GitHub ansehen</span>
+                              <ExternalLink size={11.5} strokeWidth={1.75} />
+                            </button>
+                          </div>
                         )}
 
                         {appUpdateDl &&
                           (appUpdateDl.status === "downloading" ||
                             appUpdateDl.status === "extracting" ||
                             appUpdateDl.status === "done") && (
-                            <div className="space-y-1.5 pt-1">
+                            <div className="space-y-1.5 pt-0.5">
                               <div
                                 className="flex items-center justify-between text-[11.5px] font-mono-num"
                                 style={{ color: "var(--ink-secondary)" }}
                               >
                                 <span>
                                   {appUpdateDl.status === "extracting"
-                                    ? "Installiert…"
+                                    ? "Installer wird vorbereitet…"
                                     : appUpdateDl.status === "done"
-                                      ? "Update bereit"
-                                      : `${appUpdateDl.percent.toFixed(0)} %`}
+                                      ? "Installer gestartet – Schritten folgen"
+                                      : appUpdateDl.totalBytes > 0
+                                        ? `${formatBytesMb(appUpdateDl.downloadedBytes)} / ${formatBytesMb(appUpdateDl.totalBytes)} · ${appUpdateDl.percent.toFixed(0)} %`
+                                        : `${appUpdateDl.percent.toFixed(0)} %`}
                                 </span>
                                 {appUpdateDl.status === "downloading" && (
                                   <span>{appUpdateDl.speedMbS.toFixed(1)} MB/s</span>
                                 )}
                               </div>
                               <div
-                                className="h-1 rounded-full overflow-hidden"
+                                className="h-[3px] rounded-[2px] overflow-hidden"
                                 style={{ background: "var(--bg-raised)" }}
                               >
                                 <div
-                                  className="h-full rounded-full transition-all duration-150"
+                                  className="w-full h-full origin-left transition-transform duration-150"
                                   style={{
-                                    width: `${Math.min(100, appUpdateDl.percent)}%`,
+                                    transform: `scaleX(${
+                                      appUpdateDl.status === "done" ||
+                                      appUpdateDl.status === "extracting"
+                                        ? 1
+                                        : updateRatio
+                                    })`,
                                     background:
                                       appUpdateDl.status === "done"
                                         ? "var(--signal-ok)"
@@ -1627,13 +2193,44 @@ export function HubApp({
                             </div>
                           )}
 
-                        {(updateError || appUpdateDl?.error) && (
+                        {errMessage && (
                           <div
-                            className="text-[12px] flex items-center gap-1.5"
-                            style={{ color: "var(--signal-live)" }}
+                            role="alert"
+                            className="p-3 rounded-[6px] space-y-2.5 border"
+                            style={{
+                              background: "var(--signal-live-soft)",
+                              borderColor:
+                                "color-mix(in srgb, var(--signal-live) 32%, transparent)",
+                            }}
                           >
-                            <AlertTriangle size={13} strokeWidth={1.75} className="shrink-0" />
-                            <span>{updateError ?? appUpdateDl?.error}</span>
+                            <div
+                              className="text-[12px] flex items-start gap-2"
+                              style={{ color: "var(--signal-live)" }}
+                            >
+                              <AlertTriangle size={13.5} strokeWidth={1.75} className="shrink-0 mt-0.5" />
+                              <span>
+                                {errMessage} – Verbindung prüfen und erneut versuchen oder Release manuell laden.
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={onCheckForUpdates}
+                                disabled={checkingUpdate}
+                                className="onda-btn onda-btn-secondary onda-btn-sm"
+                              >
+                                <RefreshCw size={12} strokeWidth={1.75} />
+                                <span>Erneut prüfen</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openExternalUrl(releaseUrl)}
+                                className="onda-btn onda-btn-ghost onda-btn-sm"
+                              >
+                                <ExternalLink size={12} strokeWidth={1.75} />
+                                <span>GitHub öffnen</span>
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -1642,26 +2239,48 @@ export function HubApp({
                 </div>
               </section>
 
-              <div className="flex items-center justify-between pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <button
                   type="button"
                   onClick={onOpenOnboarding}
                   className="onda-btn onda-btn-secondary"
                 >
-                  Setup-Wizard erneut öffnen
+                  Setup wiederholen
                 </button>
                 {history.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await ondaApi.clearHistory();
-                      await onRefreshAll();
-                    }}
-                    className="onda-btn onda-btn-ghost"
-                    style={{ color: "var(--signal-live)" }}
-                  >
-                    Verlauf leeren
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {confirmClearHistory ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await ondaApi.clearHistory();
+                            setConfirmClearHistory(false);
+                            await onRefreshAll();
+                          }}
+                          className="h-9 px-3.5 rounded-[6px] text-[13px] font-medium border border-[var(--signal-live)] bg-[var(--signal-live-soft)] text-[var(--signal-live)] cursor-pointer transition-[background-color,color,transform] duration-150 active:scale-[0.98]"
+                        >
+                          Wirklich löschen?
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClearHistory(false)}
+                          className="onda-btn onda-btn-ghost rounded-[6px]"
+                        >
+                          Abbrechen
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearHistory(true)}
+                        className="onda-btn onda-btn-ghost"
+                        style={{ color: "var(--signal-live)" }}
+                      >
+                        Verlauf leeren
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -1672,45 +2291,92 @@ export function HubApp({
   );
 }
 
+interface SettingRowIds {
+  labelId: string;
+  controlId: string;
+}
+
 function SettingRow({
   title,
   description,
+  hint,
+  disabled,
+  isLabelForControl,
   children,
 }: {
   title: string;
   description: string;
-  children: React.ReactNode;
+  hint?: React.ReactNode;
+  disabled?: boolean;
+  isLabelForControl?: boolean;
+  children: React.ReactNode | ((ids: SettingRowIds) => React.ReactNode);
 }) {
+  const labelId = useId();
+  const controlId = useId();
+
   return (
-    <div className="py-3.5 onda-hairline-b flex flex-wrap sm:flex-nowrap items-center justify-between gap-4">
+    <div
+      className={`py-3.5 onda-hairline-b flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 ${
+        disabled ? "opacity-50" : ""
+      }`}
+    >
       <div className="min-w-0">
-        <div className="text-[13.5px] font-medium">{title}</div>
+        {isLabelForControl ? (
+          <label
+            id={labelId}
+            htmlFor={controlId}
+            className="text-[13.5px] font-medium block cursor-pointer"
+          >
+            {title}
+          </label>
+        ) : (
+          <div id={labelId} className="text-[13.5px] font-medium">
+            {title}
+          </div>
+        )}
         <div className="text-[12.5px] mt-0.5" style={{ color: "var(--ink-secondary)" }}>
           {description}
         </div>
+        {hint}
       </div>
-      <div className="shrink-0">{children}</div>
+      <div className="shrink-0">
+        {typeof children === "function" ? children({ labelId, controlId }) : children}
+      </div>
     </div>
   );
 }
 
-function Toggle({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
+function Toggle({
+  checked,
+  onChange,
+  ariaLabelledBy,
+  disabled,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  ariaLabelledBy?: string;
+  disabled?: boolean;
+}) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      aria-labelledby={ariaLabelledBy}
+      data-checked={checked ? "true" : "false"}
+      disabled={disabled}
       onClick={() => onChange(!checked)}
-      className="w-10 h-[22px] rounded-full p-0.5 transition-colors cursor-pointer border-0 flex items-center"
-      style={{ background: checked ? "var(--accent)" : "var(--bg-raised)" }}
+      className="onda-switch w-9 h-5 rounded-[4px] p-[2px] border cursor-pointer inline-flex items-center transition-[background-color,border-color,transform] duration-150 active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed"
+      style={{
+        background: checked ? "var(--accent)" : "var(--bg-well)",
+        borderColor: checked ? "var(--accent)" : "var(--border-subtle)",
+      }}
     >
       <span
-        className="rounded-full transition-transform block"
+        className="onda-switch-thumb block w-[14px] h-[14px] rounded-[2px] transition-transform duration-150"
         style={{
-          width: "18px",
-          height: "18px",
           background: checked ? "var(--accent-ink)" : "var(--ink-secondary)",
-          transform: checked ? "translateX(18px)" : "translateX(0px)",
+          transform: checked ? "translateX(16px)" : "translateX(0px)",
         }}
       />
     </button>

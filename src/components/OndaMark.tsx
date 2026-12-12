@@ -33,22 +33,28 @@ interface WaveformProps {
   mode: "idle" | "listening" | "processing" | "done";
   height?: number;
   barCount?: number;
+  variant?: "default" | "hud";
 }
 
 export const LiveWaveform: React.FC<WaveformProps> = ({
   bars,
   mode,
-  height = 22,
+  height,
   barCount = 16,
+  variant = "default",
 }) => {
+  const isHud = variant === "hud";
+  const resolvedHeight = height ?? (isHud ? 16 : 22);
+  const floor = isHud ? 0.14 : 0.16;
+
   const source =
-    bars.length > 0 ? bars : Array.from({ length: barCount }, () => 0.16);
+    bars.length > 0 ? bars : Array.from({ length: barCount }, () => floor);
   const displayBars =
     source.length === barCount
       ? source
       : Array.from({ length: barCount }, (_, idx) => {
           const mapped = Math.floor((idx / barCount) * source.length);
-          return source[mapped] ?? 0.16;
+          return source[mapped] ?? floor;
         });
 
   const isProcessing = mode === "processing";
@@ -61,29 +67,43 @@ export const LiveWaveform: React.FC<WaveformProps> = ({
           ? "var(--signal-ok)"
           : "var(--ink-tertiary)";
 
+  const len = displayBars.length;
+  const halfSpan = (len - 1) / 2 || 1;
+
   return (
     <div
-      className="flex items-center justify-center gap-[3px]"
-      style={{ height: `${height}px` }}
+      className={`flex items-center justify-center ${isHud ? "gap-[2px]" : "gap-[3px]"}`}
+      style={{ height: `${resolvedHeight}px` }}
       aria-hidden="true"
     >
       {displayBars.map((level, idx) => {
-        const clamped = Math.max(0.16, Math.min(1, level));
+        const clamped = Math.max(floor, Math.min(1, level));
+        const centerDist = Math.abs(idx - (len - 1) / 2) / halfSpan;
+        const edgeAttenuation = 1 - centerDist * 0.38;
+        const barOpacity =
+          isHud && !isProcessing
+            ? Number((0.55 + 0.45 * clamped * edgeAttenuation).toFixed(3))
+            : undefined;
+        const isBarIdle =
+          mode === "idle" || (mode === "listening" && clamped < 0.18);
+        const barColor = isHud && isBarIdle ? "var(--ink-tertiary)" : color;
+
         return (
           <span
             key={idx}
-            className={isProcessing ? "wave-processing-bar" : ""}
+            className={`rounded-[1px] ${isProcessing ? "wave-processing-bar" : ""}`.trim()}
             style={{
-              width: "2px",
-              height: `${height}px`,
-              borderRadius: "9999px",
-              backgroundColor: color,
+              width: isHud ? "1.5px" : "2px",
+              height: `${resolvedHeight}px`,
+              borderRadius: "1px",
+              backgroundColor: barColor,
+              opacity: barOpacity,
               transformOrigin: "center",
               transform: isProcessing ? undefined : `scaleY(${clamped.toFixed(3)})`,
               animationDelay: isProcessing ? `${idx * 42}ms` : undefined,
               transition: isProcessing
                 ? undefined
-                : "transform 70ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease",
+                : "transform 70ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease, opacity 120ms ease",
               willChange: "transform",
             }}
           />
