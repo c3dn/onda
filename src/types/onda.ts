@@ -1,7 +1,7 @@
 export type GpuBackend = "cuda" | "vulkan" | "metal" | "cpu";
 export type CleanupLevel = "raw" | "light" | "polished";
 export type HotkeyMode = "smart" | "pushToTalk" | "toggle";
-export type DictationLanguage = "auto" | "de" | "en";
+export type DictationLanguage = "de-en" | "auto" | "de" | "en";
 export type ModelKind = "stt" | "llm";
 export type SttProvider = "local" | "groq";
 export type CleanupProvider = "local" | "openrouter" | "instant";
@@ -60,6 +60,7 @@ export interface OndaConfig {
   openrouterApiKey: string;
   openrouterModel: string;
   groqApiKey: string;
+  groqSttModel?: string;
   idleUnloadMinutes: number;
   streamingEnabled: boolean;
   soundFeedback: boolean;

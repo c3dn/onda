@@ -273,6 +273,8 @@ impl EngineManager {
             / 2)
         .clamp(4, 8);
 
+        let beam_size = whisper_default_beam_size(config.gpu_backend);
+
         let mut cmd = Command::new(bin);
         cmd.arg("--model")
             .arg(model)
@@ -283,7 +285,7 @@ impl EngineManager {
             .arg("--threads")
             .arg(threads.to_string())
             .arg("--beam-size")
-            .arg("1")
+            .arg(beam_size)
             .arg("--no-timestamps")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -376,6 +378,13 @@ impl EngineManager {
 impl Drop for EngineManager {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+fn whisper_default_beam_size(backend: GpuBackend) -> &'static str {
+    match backend {
+        GpuBackend::Cpu => "2",
+        GpuBackend::Cuda | GpuBackend::Metal | GpuBackend::Vulkan => "5",
     }
 }
 
@@ -1062,5 +1071,13 @@ mod tests {
         assert_eq!(found.as_deref(), Some(bin.as_path()));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn whisper_beam_size_scales_with_gpu_backend() {
+        assert_eq!(whisper_default_beam_size(GpuBackend::Cuda), "5");
+        assert_eq!(whisper_default_beam_size(GpuBackend::Metal), "5");
+        assert_eq!(whisper_default_beam_size(GpuBackend::Vulkan), "5");
+        assert_eq!(whisper_default_beam_size(GpuBackend::Cpu), "2");
     }
 }

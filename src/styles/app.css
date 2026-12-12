@@ -6,6 +6,13 @@
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+/* ============================================================================
+   ONDA STUDIO v2 — Tactile Audio-Instrument Design Tokens
+   Dark (Default): Studio Obsidian (warm anodized carbon + bone ink + tungsten amber)
+   Light:          Warm Archival Paper (milled porcelain + carbon ink + burnished amber)
+   Radii:          Strict architectural scale (2 / 4 / 6 / 8 / 10 px) — ZERO pills
+   ============================================================================ */
+
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
@@ -14,78 +21,173 @@
   --font-display: "Newsreader", Georgia, "Times New Roman", serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --bg-canvas: #09090b;
-  --bg-surface: #111114;
-  --bg-raised: #18181c;
-  --bg-raised-hover: #202026;
-  --bg-well: #060608;
+  /* Architectural Radius Scale (Zero Pills) */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 10px;
 
-  --ink-primary: #f4f3ee;
-  --ink-secondary: #aaa8a1;
-  --ink-tertiary: #8c8982;
+  /* Motion Curves */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
 
-  --cta-bg: #f4f3ee;
+  /* Surface Elevation — Warm Obsidian Carbon (whisper-stepped lightness) */
+  --bg-canvas: #0a0a0c;
+  --bg-rail: #0d0d10;
+  --bg-surface: #121216;
+  --bg-surface-hover: #16161b;
+  --bg-raised: #1a1a20;
+  --bg-raised-hover: #23232b;
+  --bg-well: #070709;
+  --bg-well-hover: #0a0a0d;
+
+  /* Ink Hierarchy — Four Warm Tiers (AA/AAA verified on all surfaces) */
+  --ink-primary: #f5f3ec;
+  --ink-secondary: #aba89f;
+  --ink-tertiary: #8d8a82;
+  --ink-quaternary: #6b6862;
+
+  /* Primary Monochrome Action */
+  --cta-bg: #f5f3ec;
   --cta-hover: #ffffff;
-  --cta-ink: #09090b;
+  --cta-ink: #0a0a0c;
 
-  --accent: #e8a458;
-  --accent-hover: #f0b46e;
-  --accent-ink: #09090b;
-  --accent-soft: rgba(232, 164, 88, 0.13);
-  --accent-ring: rgba(232, 164, 88, 0.36);
+  /* Warm Studio Tungsten Amber — Reserved for active controls, focus, AI, command */
+  --accent: #e9a24e;
+  --accent-hover: #f2b466;
+  --accent-ink: #0a0a0c;
+  --accent-soft: rgba(233, 162, 78, 0.12);
+  --accent-ring: rgba(233, 162, 78, 0.36);
 
-  --signal-live: #f06458;
-  --signal-live-soft: rgba(240, 100, 88, 0.14);
-  --signal-ok: #5ac890;
-  --signal-ok-soft: rgba(90, 200, 144, 0.13);
+  /* Acoustic & System Signals */
+  --signal-live: #f16357;
+  --signal-live-soft: rgba(241, 99, 87, 0.13);
+  --signal-live-ring: rgba(241, 99, 87, 0.34);
 
-  --border-hairline: rgba(255, 255, 255, 0.065);
-  --border-subtle: rgba(255, 255, 255, 0.11);
-  --border-emphasis: rgba(255, 255, 255, 0.22);
+  --signal-ok: #56c98e;
+  --signal-ok-soft: rgba(86, 201, 142, 0.12);
+  --signal-ok-ring: rgba(86, 201, 142, 0.32);
 
-  --selection-bg: rgba(232, 164, 88, 0.28);
-  --selection-ink: #f4f3ee;
+  /* Structural Warm Bone Hairlines */
+  --border-hairline: rgba(245, 243, 236, 0.068);
+  --border-subtle: rgba(245, 243, 236, 0.115);
+  --border-emphasis: rgba(245, 243, 236, 0.22);
 
-  --shadow-pill: 0 6px 12px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  /* Overhead Studio Lighting & Tactile Material Depth */
+  --bevel-top: rgba(255, 253, 247, 0.075);
+  --bevel-top-strong: rgba(255, 253, 247, 0.13);
+  --well-inset: inset 0 1px 2px rgba(0, 0, 0, 0.56);
+  --control-bevel: inset 0 1px 0 rgba(255, 253, 247, 0.075);
+  --control-bevel-primary: inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  --kbd-shadow:
+    inset 0 1px 0 rgba(255, 253, 247, 0.09),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.48);
+
+  /* Selection */
+  --selection-bg: rgba(233, 162, 78, 0.28);
+  --selection-ink: #f5f3ec;
+
+  /* Floating Overlay Shadows (Calibrated for 292×68 transparent HUD window — zero edge clipping) */
+  --shadow-pill:
+    0 8px 14px -3px rgba(0, 0, 0, 0.64),
+    0 2px 6px -1px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 253, 247, 0.09);
+  --shadow-floating:
+    0 18px 38px -8px rgba(0, 0, 0, 0.66),
+    0 6px 14px -4px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 253, 247, 0.08);
+
+  /* Onboarding Subtle Overhead Studio Warmth */
+  --stage-ambient: radial-gradient(
+    62% 38% at 50% 0%,
+    rgba(233, 162, 78, 0.065) 0%,
+    transparent 72%
+  );
 }
 
 [data-theme="light"] {
   color-scheme: light;
 
-  --bg-canvas: #f6f5f1;
-  --bg-surface: #ffffff;
-  --bg-raised: #eceae3;
-  --bg-raised-hover: #e2dfd6;
-  --bg-well: #eeece5;
+  /* Surface Elevation — Warm Archival Paper & Milled Porcelain */
+  --bg-canvas: #f4f2ec;
+  --bg-rail: #ece9e0;
+  --bg-surface: #fcfbf8;
+  --bg-surface-hover: #f7f5ef;
+  --bg-raised: #ffffff;
+  --bg-raised-hover: #f6f4ee;
+  --bg-well: #e8e5dc;
+  --bg-well-hover: #e1ddd2;
 
-  --ink-primary: #141312;
-  --ink-secondary: #56534d;
-  --ink-tertiary: #605c54;
+  /* Ink Hierarchy — Carbon Ink on Archival Paper (≥5.4:1 AA even on recessed wells) */
+  --ink-primary: #161513;
+  --ink-secondary: #514e47;
+  --ink-tertiary: #5c5850;
+  --ink-quaternary: #8a857b;
 
-  --cta-bg: #141312;
-  --cta-hover: #262523;
-  --cta-ink: #f6f5f1;
+  /* Primary Monochrome Action */
+  --cta-bg: #161513;
+  --cta-hover: #262420;
+  --cta-ink: #f8f7f3;
 
-  --accent: #94520c;
-  --accent-hover: #7d4409;
-  --accent-ink: #ffffff;
-  --accent-soft: rgba(148, 82, 12, 0.10);
-  --accent-ring: rgba(148, 82, 12, 0.34);
+  /* Burnished Studio Amber (≥5.3:1 AA on paper/porcelain) */
+  --accent: #9a530a;
+  --accent-hover: #7e4206;
+  --accent-ink: #fcfbf8;
+  --accent-soft: rgba(154, 83, 10, 0.1);
+  --accent-ring: rgba(154, 83, 10, 0.34);
 
-  --signal-live: #b83226;
-  --signal-live-soft: rgba(184, 50, 38, 0.10);
-  --signal-ok: #186a42;
-  --signal-ok-soft: rgba(24, 106, 66, 0.10);
+  /* Acoustic & System Signals (High AA Contrast) */
+  --signal-live: #ba2f23;
+  --signal-live-soft: rgba(186, 47, 35, 0.1);
+  --signal-live-ring: rgba(186, 47, 35, 0.32);
 
-  --border-hairline: rgba(20, 19, 18, 0.08);
-  --border-subtle: rgba(20, 19, 18, 0.13);
-  --border-emphasis: rgba(20, 19, 18, 0.24);
+  --signal-ok: #166b41;
+  --signal-ok-soft: rgba(22, 107, 65, 0.1);
+  --signal-ok-ring: rgba(22, 107, 65, 0.3);
 
-  --selection-bg: rgba(148, 82, 12, 0.20);
-  --selection-ink: #141312;
+  /* Structural Warm Ink Hairlines */
+  --border-hairline: rgba(22, 21, 19, 0.085);
+  --border-subtle: rgba(22, 21, 19, 0.145);
+  --border-emphasis: rgba(22, 21, 19, 0.26);
 
-  --shadow-pill: 0 6px 12px rgba(20, 19, 18, 0.16);
+  /* Porcelain Lighting & Tactile Material Depth */
+  --bevel-top: rgba(255, 255, 255, 0.86);
+  --bevel-top-strong: rgba(255, 255, 255, 0.96);
+  --well-inset: inset 0 1px 2px rgba(22, 21, 19, 0.085);
+  --control-bevel:
+    inset 0 1px 0 rgba(255, 255, 255, 0.88),
+    0 1px 1px rgba(22, 21, 19, 0.045);
+  --control-bevel-primary: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --kbd-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    inset 0 -1.5px 0 rgba(22, 21, 19, 0.13);
+
+  /* Selection */
+  --selection-bg: rgba(154, 83, 10, 0.2);
+  --selection-ink: #161513;
+
+  /* Floating Overlay Shadows (Calibrated for 292×68 transparent HUD window — zero edge clipping) */
+  --shadow-pill:
+    0 8px 14px -3px rgba(22, 21, 19, 0.18),
+    0 2px 6px -1px rgba(22, 21, 19, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow-floating:
+    0 18px 38px -8px rgba(22, 21, 19, 0.18),
+    0 6px 14px -4px rgba(22, 21, 19, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+
+  /* Onboarding Subtle Warm Light */
+  --stage-ambient: radial-gradient(
+    62% 38% at 50% 0%,
+    rgba(154, 83, 10, 0.045) 0%,
+    transparent 72%
+  );
 }
+
+/* ============================================================================
+   BASE & BROWSER SURFACES
+   ============================================================================ */
 
 * {
   box-sizing: border-box;
@@ -98,7 +200,7 @@ body {
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.55;
-  letter-spacing: 0.005em;
+  letter-spacing: 0.004em;
   background-color: var(--bg-canvas);
   color: var(--ink-primary);
   -webkit-font-smoothing: antialiased;
@@ -139,12 +241,16 @@ select {
   caret-color: var(--accent);
 }
 
+/* ============================================================================
+   TYPOGRAPHY UTILITIES
+   ============================================================================ */
+
 .font-editorial {
   font-family: var(--font-display);
   font-weight: 400;
   font-optical-sizing: auto;
-  letter-spacing: -0.02em;
-  line-height: 1.08;
+  letter-spacing: -0.022em;
+  line-height: 1.06;
   text-wrap: balance;
 }
 
@@ -156,39 +262,46 @@ select {
 
 .prose-dictation {
   font-size: 15px;
-  line-height: 1.6;
+  line-height: 1.62;
   letter-spacing: 0;
   max-width: 68ch;
   text-wrap: pretty;
+  color: var(--ink-primary);
 }
 
 .selectable {
   user-select: text;
 }
 
-/* Monochrome & architectural buttons */
+/* ============================================================================
+   TACTILE HARDWARE BUTTONS
+   ============================================================================ */
+
 .onda-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
   height: 36px;
-  padding: 0 16px;
-  border-radius: 6px;
+  padding: 0 15px;
+  border-radius: var(--radius-md);
   font-size: 13px;
   font-weight: 500;
   line-height: 1;
   border: 1px solid transparent;
   cursor: pointer;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
   transition:
-    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    box-shadow 140ms var(--ease-out),
+    transform 100ms var(--ease-out);
 }
 
 .onda-btn:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.97);
 }
 
 .onda-btn:disabled {
@@ -200,6 +313,7 @@ select {
   background: var(--cta-bg);
   color: var(--cta-ink);
   font-weight: 500;
+  box-shadow: var(--control-bevel-primary);
 }
 
 .onda-btn-primary:hover:not(:disabled) {
@@ -210,6 +324,7 @@ select {
   background: var(--bg-raised);
   color: var(--ink-primary);
   border-color: var(--border-subtle);
+  box-shadow: var(--control-bevel);
 }
 
 .onda-btn-secondary:hover:not(:disabled) {
@@ -227,28 +342,73 @@ select {
   color: var(--ink-primary);
 }
 
+.onda-btn-danger {
+  background: var(--signal-live-soft);
+  color: var(--signal-live);
+  border-color: var(--signal-live-ring);
+}
+
+.onda-btn-danger:hover:not(:disabled) {
+  border-color: var(--signal-live);
+}
+
+/* Studio Live Dictation Trigger (Idle = Primary Bone, Recording = Coral Live) */
+.onda-btn-record {
+  background: var(--cta-bg);
+  color: var(--cta-ink);
+  font-weight: 500;
+  box-shadow: var(--control-bevel-primary);
+}
+
+.onda-btn-record:hover:not(:disabled) {
+  background: var(--cta-hover);
+}
+
+.onda-btn-record[data-recording="true"] {
+  background: var(--signal-live);
+  color: #ffffff;
+  border-color: transparent;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.onda-btn-record[data-recording="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--signal-live) 88%, #ffffff);
+}
+
 .onda-btn-sm {
   height: 32px;
   padding: 0 12px;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   font-size: 12px;
+  gap: 6px;
 }
 
-/* Architectural icon button */
+.onda-btn-xs {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  gap: 5px;
+}
+
+/* Architectural Icon Button */
 .onda-icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-md);
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink-secondary);
   cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
   transition:
-    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 110ms var(--ease-out),
+    border-color 110ms var(--ease-out),
+    color 110ms var(--ease-out),
+    transform 100ms var(--ease-out);
 }
 
 .onda-icon-btn:hover:not(:disabled) {
@@ -260,10 +420,11 @@ select {
   background: var(--bg-raised);
   border-color: var(--border-subtle);
   color: var(--ink-primary);
+  box-shadow: var(--control-bevel);
 }
 
 .onda-icon-btn:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.97);
 }
 
 .onda-icon-btn:disabled {
@@ -271,20 +432,84 @@ select {
   cursor: not-allowed;
 }
 
-/* Sidebar navigation item */
+/* Studio Toggle Chip (Flüstern / Presets) */
+.onda-chip-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out),
+    color 120ms var(--ease-out),
+    transform 100ms var(--ease-out);
+}
+
+.onda-chip-toggle:hover:not(:disabled):not([data-active="true"]):not([aria-pressed="true"]) {
+  background: var(--bg-raised);
+  border-color: var(--border-emphasis);
+  color: var(--ink-primary);
+}
+
+.onda-chip-toggle[data-active="true"],
+.onda-chip-toggle[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+}
+
+.onda-chip-toggle:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.onda-chip-toggle:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* ============================================================================
+   STUDIO LEFT RAIL & NAVIGATION
+   ============================================================================ */
+
+.onda-rail {
+  background: var(--bg-rail);
+  border-right: 1px solid var(--border-hairline);
+}
+
 .onda-nav-item {
   display: flex;
   align-items: center;
-  border-radius: 6px;
+  gap: 10px;
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+  /* Hover Restraint: crisp immediate hover, tactile press */
   transition:
-    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 80ms var(--ease-out),
+    border-color 80ms var(--ease-out),
+    color 80ms var(--ease-out),
+    transform 100ms var(--ease-out);
 }
 
 .onda-nav-item:hover:not(:disabled):not([data-active="true"]) {
@@ -296,20 +521,34 @@ select {
   background: var(--bg-surface);
   border-color: var(--border-subtle);
   color: var(--ink-primary);
+  box-shadow: var(--control-bevel);
 }
 
 .onda-nav-item:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.985);
 }
 
-/* Concentric segmented control */
+/* Recessed Engine Deck Readout in Left Rail Footer */
+.onda-engine-deck {
+  padding: 10px 11px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--well-inset);
+}
+
+/* ============================================================================
+   CONCENTRIC SEGMENTED CONTROL
+   ============================================================================ */
+
 .onda-segmented {
   display: inline-flex;
   align-items: center;
   padding: 2px;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   background: var(--bg-well);
   border: 1px solid var(--border-hairline);
+  box-shadow: var(--well-inset);
 }
 
 .onda-segmented-btn {
@@ -317,20 +556,24 @@ select {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  padding: 4px 10px;
-  border-radius: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: transparent;
-  color: var(--ink-secondary);
+  color: var(--ink-tertiary);
   font-size: 12px;
   font-weight: 500;
-  line-height: 1.2;
+  line-height: 1;
   cursor: pointer;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
   transition:
-    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    box-shadow 140ms var(--ease-out),
+    transform 100ms var(--ease-out);
 }
 
 .onda-segmented-btn:hover:not(:disabled):not([data-active="true"]):not([aria-pressed="true"]) {
@@ -340,11 +583,13 @@ select {
 .onda-segmented-btn[data-active="true"],
 .onda-segmented-btn[aria-pressed="true"] {
   background: var(--bg-raised);
+  border-color: var(--border-hairline);
   color: var(--ink-primary);
+  box-shadow: var(--control-bevel);
 }
 
 .onda-segmented-btn:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.97);
 }
 
 .onda-segmented-btn:disabled {
@@ -352,7 +597,10 @@ select {
   cursor: not-allowed;
 }
 
-/* Architectural toggle switch */
+/* ============================================================================
+   ARCHITECTURAL TOGGLE SWITCH
+   ============================================================================ */
+
 .onda-switch {
   position: relative;
   display: inline-flex;
@@ -361,14 +609,16 @@ select {
   width: 36px;
   height: 20px;
   padding: 2px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-well);
+  box-shadow: var(--well-inset);
   cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
   transition:
-    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    transform 100ms var(--ease-out);
 }
 
 .onda-switch:hover:not(:disabled) {
@@ -380,10 +630,11 @@ select {
 .onda-switch[data-active="true"] {
   background: var(--accent);
   border-color: var(--accent);
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.18);
 }
 
 .onda-switch:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.97);
 }
 
 .onda-switch:disabled {
@@ -395,12 +646,13 @@ select {
   display: block;
   width: 14px;
   height: 14px;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   background: var(--ink-secondary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
   transform: translateX(0);
   transition:
-    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    transform 160ms var(--ease-out),
+    background-color 160ms var(--ease-out);
 }
 
 .onda-switch[aria-checked="true"] .onda-switch-thumb,
@@ -410,78 +662,59 @@ select {
   transform: translateX(16px);
 }
 
-/* Inline architectural tags */
-.onda-tag,
-.onda-tag-accent {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 6px;
-  border-radius: 4px;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 10.5px;
-  font-weight: 500;
-  line-height: 1.3;
-  letter-spacing: 0.03em;
+/* ============================================================================
+   STUDIO CONSOLE, TELEMETRY STRIP, PANELS & RECESSED WELLS
+   ============================================================================ */
+
+/* Live Dictation Studio Control Bar */
+.onda-console {
+  background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-raised);
-  color: var(--ink-secondary);
+  border-radius: var(--radius-lg);
+  box-shadow: inset 0 1px 0 var(--bevel-top);
 }
 
-.onda-tag-accent {
-  background: var(--accent-soft);
-  border-color: var(--accent-ring);
-  color: var(--accent);
+/* Calibrated Telemetry Readout Strip */
+.onda-telemetry-strip {
+  display: grid;
+  background: var(--bg-surface);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 var(--bevel-top);
 }
 
-/* Row delete action */
-.onda-row-delete {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ink-tertiary);
-  opacity: 0.45;
-  cursor: pointer;
-  transition:
-    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+.onda-telemetry-cell {
+  padding: 12px 14px;
+  min-width: 0;
 }
 
-.group:hover .onda-row-delete,
-.group:focus-within .onda-row-delete,
-.onda-row-delete:hover,
-.onda-row-delete:focus-visible {
-  opacity: 1;
+@media (min-width: 640px) {
+  .onda-telemetry-cell + .onda-telemetry-cell {
+    border-left: 1px solid var(--border-hairline);
+  }
 }
 
-.onda-row-delete:hover:not(:disabled) {
-  background: var(--signal-live-soft);
-  color: var(--signal-live);
+/* Mounted Studio Panel (Single-elevation bordered surface with subtle top catch) */
+.onda-panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: inset 0 1px 0 var(--bevel-top);
 }
 
-.onda-row-delete:active:not(:disabled) {
-  transform: scale(0.98);
-}
-
-.onda-row-delete:disabled {
-  opacity: 0.25;
-  cursor: not-allowed;
-}
-
-/* Recessed obsidian well & inputs */
+/* Recessed Acoustic / Input Well */
 .onda-well {
   background: var(--bg-well);
   border: 1px solid var(--border-hairline);
-  border-radius: 10px;
+  border-radius: var(--radius-xl);
+  box-shadow: var(--well-inset);
+}
+
+.onda-well-sm {
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--well-inset);
 }
 
 .onda-well:has(textarea:focus-visible) {
@@ -490,25 +723,120 @@ select {
   outline-offset: 2px;
 }
 
+/* Recessed Live Acoustic Meter Well */
+.onda-meter-well {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  box-shadow: var(--well-inset);
+}
+
+/* Flow Stream Transcript Entry (Hairline separated; mounted slip when selected) */
+.onda-entry {
+  border-bottom: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  border-top: 1px solid transparent;
+  border-left: 1px solid transparent;
+  border-right: 1px solid transparent;
+  transition:
+    background-color 90ms var(--ease-out),
+    border-color 110ms var(--ease-out);
+}
+
+.onda-entry:hover:not([data-selected="true"]) {
+  background: var(--bg-surface-hover);
+}
+
+.onda-entry[data-selected="true"] {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  box-shadow: inset 0 1px 0 var(--bevel-top);
+}
+
+/* Recessed Raw-vs-Cleaned Transcript Diff Tray */
+.onda-diff-well {
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  box-shadow: var(--well-inset);
+  padding: 10px 12px;
+}
+
+/* Onboarding Selectable Profile Surface */
+.onda-profile-row {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  background: transparent;
+  transition:
+    background-color 110ms var(--ease-out),
+    border-color 120ms var(--ease-out);
+}
+
+.onda-profile-row:hover:not([data-selected="true"]) {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-subtle);
+}
+
+.onda-profile-row[data-selected="true"] {
+  background: var(--bg-surface);
+  border-color: var(--border-emphasis);
+  box-shadow: inset 0 1px 0 var(--bevel-top);
+}
+
+/* Unified Semantic Callouts (Full 1px perimeter border — never side-bar-only) */
+.onda-callout {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  padding: 12px 14px;
+}
+
+.onda-callout-accent {
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+}
+
+.onda-callout-ok {
+  border-color: var(--signal-ok-ring);
+  background: var(--signal-ok-soft);
+}
+
+.onda-callout-live {
+  border-color: var(--signal-live-ring);
+  background: var(--signal-live-soft);
+}
+
+/* ============================================================================
+   INPUTS, TAGS, SCULPTED KEYCAPS, LEDS & PROGRESS
+   ============================================================================ */
+
 .onda-input {
   width: 100%;
   background: var(--bg-well);
   color: var(--ink-primary);
   border: 1px solid var(--border-subtle);
-  border-radius: 6px;
+  border-radius: var(--radius-md);
+  box-shadow: var(--well-inset);
   padding: 9px 12px;
   font-size: 13px;
   font-family: inherit;
   line-height: 1.45;
   transition:
-    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    border-color 140ms var(--ease-out),
+    background-color 140ms var(--ease-out);
 }
 
 input.onda-input,
 select.onda-input {
   height: 36px;
   padding: 0 12px;
+}
+
+.onda-input:hover:not(:disabled):not(:focus) {
+  border-color: var(--border-emphasis);
 }
 
 .onda-input:focus {
@@ -529,21 +857,245 @@ select.onda-input option {
   color: var(--ink-primary);
 }
 
-.onda-kbd {
+/* Architectural Inline Tags (4px radius, zero pills) */
+.onda-tag,
+.onda-tag-accent,
+.onda-tag-ok,
+.onda-tag-live {
   display: inline-flex;
   align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.025em;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.onda-tag-sans {
+  font-family: var(--font-sans);
+  letter-spacing: 0.005em;
+  font-size: 11px;
+}
+
+.onda-tag-accent {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+}
+
+.onda-tag-ok {
+  background: var(--signal-ok-soft);
+  border-color: var(--signal-ok-ring);
+  color: var(--signal-ok);
+}
+
+.onda-tag-live {
+  background: var(--signal-live-soft);
+  border-color: var(--signal-live-ring);
+  color: var(--signal-live);
+}
+
+/* Sculpted Hardware Keycap */
+.onda-kbd,
+.onda-kbd-accent {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 22px;
   padding: 2px 7px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.01em;
   font-size: 11px;
   font-weight: 500;
+  line-height: 1.25;
   color: var(--ink-primary);
   background: var(--bg-raised);
   border: 1px solid var(--border-subtle);
+  box-shadow: var(--kbd-shadow);
 }
 
+.onda-kbd-accent {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+}
+
+/* Calibrated Square Architectural Tally LEDs (2px radius — never circles) */
+.onda-led {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-xs);
+  flex-shrink: 0;
+  background: var(--ink-tertiary);
+}
+
+.onda-led-ok {
+  background: var(--signal-ok);
+  box-shadow: 0 0 0 2px var(--signal-ok-soft);
+}
+
+.onda-led-accent {
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.onda-led-live {
+  background: var(--signal-live);
+  box-shadow: 0 0 0 2px var(--signal-live-soft);
+}
+
+.onda-led-idle {
+  background: var(--ink-tertiary);
+}
+
+/* Hairline Progress Track */
+.onda-progress-track {
+  height: 3px;
+  width: 100%;
+  border-radius: var(--radius-xs);
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+}
+
+.onda-progress-fill {
+  width: 100%;
+  height: 100%;
+  transform-origin: left center;
+  background: var(--accent);
+  transition:
+    transform 160ms var(--ease-out),
+    background-color 180ms var(--ease-out);
+}
+
+.onda-progress-fill[data-done="true"] {
+  background: var(--signal-ok);
+}
+
+/* Onboarding Step Indicator Bar */
+.onda-step-bar {
+  display: inline-block;
+  height: 2px;
+  width: 16px;
+  border-radius: var(--radius-xs);
+  background: var(--border-subtle);
+  transition:
+    width 200ms var(--ease-out),
+    background-color 200ms var(--ease-out);
+}
+
+.onda-step-bar[data-state="active"] {
+  width: 28px;
+  background: var(--accent);
+}
+
+.onda-step-bar[data-state="done"] {
+  width: 16px;
+  background: var(--signal-ok);
+}
+
+/* Hotkey Preset Chip */
+.onda-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 110ms var(--ease-out),
+    border-color 110ms var(--ease-out),
+    color 110ms var(--ease-out),
+    transform 100ms var(--ease-out);
+}
+
+.onda-preset-chip:hover:not(:disabled):not([data-active="true"]) {
+  background: var(--bg-raised);
+  border-color: var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.onda-preset-chip[data-active="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+}
+
+.onda-preset-chip:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.onda-preset-chip:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* Row Delete Action */
+.onda-row-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ink-tertiary);
+  opacity: 0.45;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 110ms var(--ease-out),
+    color 110ms var(--ease-out),
+    opacity 120ms var(--ease-out),
+    transform 100ms var(--ease-out);
+}
+
+.group:hover .onda-row-delete,
+.group:focus-within .onda-row-delete,
+.onda-row-delete:hover,
+.onda-row-delete:focus-visible {
+  opacity: 1;
+}
+
+.onda-row-delete:hover:not(:disabled) {
+  background: var(--signal-live-soft);
+  color: var(--signal-live);
+}
+
+.onda-row-delete:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.onda-row-delete:disabled {
+  opacity: 0.25;
+  cursor: not-allowed;
+}
+
+/* Structural Hairlines */
 .onda-hairline-b {
   border-bottom: 1px solid var(--border-hairline);
 }
@@ -552,7 +1104,130 @@ select.onda-input option {
   border-top: 1px solid var(--border-hairline);
 }
 
-/* Quiet scrollbars */
+/* ============================================================================
+   FLOATING STUDIO HUD (PillApp) & FLOATING DIALOG (UpdatePopup)
+   Single-elevation strategy: 1px semantic ring integrated into box-shadow
+   ============================================================================ */
+
+.onda-hud {
+  --hud-ring: var(--border-subtle);
+  width: 270px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border-radius: var(--radius-xl);
+  background: var(--bg-surface);
+  box-shadow:
+    0 0 0 1px var(--hud-ring),
+    var(--shadow-pill);
+  transition:
+    background-color 180ms var(--ease-out),
+    box-shadow 180ms var(--ease-out);
+}
+
+.onda-hud[data-state="listening"] {
+  --hud-ring: var(--signal-live-ring);
+}
+
+.onda-hud[data-state="handsfree"],
+.onda-hud[data-state="processing"] {
+  --hud-ring: var(--accent-ring);
+}
+
+.onda-hud[data-state="command"] {
+  --hud-ring: var(--accent-ring);
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+}
+
+.onda-hud[data-state="done"] {
+  --hud-ring: var(--signal-ok-ring);
+}
+
+.onda-hud[data-state="error"] {
+  --hud-ring: var(--signal-live-ring);
+}
+
+.onda-hud-meter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-well);
+  box-shadow: var(--well-inset);
+}
+
+.onda-floating-dialog {
+  border-radius: var(--radius-xl);
+  background: var(--bg-surface);
+  box-shadow:
+    0 0 0 1px var(--accent-ring),
+    var(--shadow-floating);
+  animation: onda-panel-enter 200ms var(--ease-out) both;
+}
+
+/* ============================================================================
+   EDGE-AWARE SCROLL FADES (Craft Layout)
+   Activates progressively where scroll-driven animations are supported;
+   stays clean (0px) on engines without scroll-timeline support.
+   ============================================================================ */
+
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes onda-fade-start {
+  from {
+    --fade-start: 0px;
+  }
+  to {
+    --fade-start: 2rem;
+  }
+}
+
+@keyframes onda-fade-end {
+  from {
+    --fade-end: 2rem;
+  }
+  to {
+    --fade-end: 0px;
+  }
+}
+
+@supports (animation-timeline: scroll()) {
+  .onda-scroll-fade-y {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent,
+      black var(--fade-start),
+      black calc(100% - var(--fade-end)),
+      transparent
+    );
+    animation:
+      onda-fade-start 1ms linear both,
+      onda-fade-end 1ms linear both;
+    animation-range:
+      0 2.5rem,
+      calc(100% - 2.5rem) 100%;
+    animation-timeline: scroll(self y);
+  }
+}
+
+/* ============================================================================
+   QUIET SCROLLBARS
+   ============================================================================ */
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -562,17 +1237,32 @@ select.onda-input option {
 }
 ::-webkit-scrollbar-thumb {
   background: var(--border-subtle);
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--border-emphasis);
 }
 
+/* ============================================================================
+   MOTION KEYFRAMES & REDUCED-MOTION SUPPORT
+   ============================================================================ */
+
+@keyframes onda-panel-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 @keyframes onda-wave-pulse {
   0%,
   100% {
-    opacity: 0.38;
-    transform: scaleY(0.42);
+    opacity: 0.36;
+    transform: scaleY(0.38);
   }
   50% {
     opacity: 1;
@@ -592,13 +1282,13 @@ select.onda-input option {
     transform: scale(1);
   }
   50% {
-    opacity: 0.45;
-    transform: scale(0.82);
+    opacity: 0.44;
+    transform: scale(0.84);
   }
 }
 
 .live-dot-pulse {
-  animation: onda-live-breath 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: onda-live-breath 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

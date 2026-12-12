@@ -1,8 +1,8 @@
 use crate::audio::RecordedAudio;
 use crate::engine::{LLAMA_PORT, WHISPER_PORT};
 use crate::types::{
-    AppTone, CleanupLevel, CleanupProvider, DictationEntry, DictationLanguage, DictionaryTerm,
-    GpuBackend, OndaConfig, SnippetItem, SttProvider,
+    default_groq_stt_model, AppTone, CleanupLevel, CleanupProvider, DictationEntry,
+    DictationLanguage, DictionaryTerm, GpuBackend, OndaConfig, SnippetItem, SttProvider,
 };
 use chrono::Utc;
 use reqwest::multipart;
@@ -57,9 +57,32 @@ pub struct CleanupOutcome {
 
 pub type CleanupResult = CleanupOutcome;
 
+const DENGLISCH_SEED_TECHNICAL: &str =
+    "Lass uns das UI in Figma designen, den Bug im Backend fixen und das Feature per Pull Request deployen.";
+const DENGLISCH_SEED_GENERAL: &str =
+    "Lass uns kurz im Call das Update reviewen, das Feedback einarbeiten und den Launch finalisieren.";
+const STT_PROMPT_MAX_CHARS: usize = 580;
+const STT_DICT_MAX_CHARS: usize = 220;
+const STT_CTX_MAX_CHARS: usize = 200;
+
+fn effective_groq_stt_model(config: &OndaConfig) -> String {
+    let trimmed = config.groq_stt_model.trim();
+    if trimmed.is_empty() {
+        default_groq_stt_model()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn stt_provider_label(config: &OndaConfig) -> String {
     match config.stt_provider {
-        SttProvider::Groq => "Groq Turbo".to_string(),
+        SttProvider::Groq => {
+            if effective_groq_stt_model(config) == "whisper-large-v3" {
+                "Groq Large v3".to_string()
+            } else {
+                "Groq Turbo".to_string()
+            }
+        }
         SttProvider::Local => match config.gpu_backend {
             GpuBackend::Cuda => "Whisper CUDA".to_string(),
             GpuBackend::Metal => "Whisper Metal".to_string(),
@@ -69,61 +92,170 @@ pub fn stt_provider_label(config: &OndaConfig) -> String {
     }
 }
 
-pub async fn transcribe_wav(
-    wav_bytes: Vec<u8>,
-    config: &OndaConfig,
-    dictionary: &[DictionaryTerm],
-) -> Result<(String, u64), String> {
-    transcribe_wav_with_context(wav_bytes, config, dictionary, None).await
-}
-
 pub async fn transcribe_wav_with_context(
     wav_bytes: Vec<u8>,
     config: &OndaConfig,
     dictionary: &[DictionaryTerm],
+    tone: AppTone,
     prior_context: Option<&str>,
+    is_streaming_chunk: bool,
 ) -> Result<(String, u64), String> {
     match config.stt_provider {
         SttProvider::Local => {
-            transcribe_local_whisper(wav_bytes, config, dictionary, prior_context).await
+            transcribe_local_whisper(
+                wav_bytes,
+                config,
+                dictionary,
+                tone,
+                prior_context,
+                is_streaming_chunk,
+            )
+            .await
         }
         SttProvider::Groq => {
-            transcribe_groq_whisper(wav_bytes, config, dictionary, prior_context).await
+            transcribe_groq_whisper(wav_bytes, config, dictionary, tone, prior_context).await
         }
     }
 }
 
-fn build_stt_prompt(dictionary: &[DictionaryTerm], prior_context: Option<&str>) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    if !dictionary.is_empty() {
-        let terms: Vec<&str> = dictionary
-            .iter()
-            .map(|d| d.term.trim())
-            .filter(|t| !t.is_empty())
-            .collect();
-        if !terms.is_empty() {
-            parts.push(terms.join(", "));
+fn denglisch_seed_sentence(tone: AppTone) -> &'static str {
+    match tone {
+        AppTone::Technical => DENGLISCH_SEED_TECHNICAL,
+        AppTone::Default | AppTone::Casual | AppTone::Professional => DENGLISCH_SEED_GENERAL,
+    }
+}
+
+fn local_whisper_language(language: DictationLanguage) -> &'static str {
+    match language {
+        DictationLanguage::DeEn | DictationLanguage::De => "de",
+        DictationLanguage::Auto => "auto",
+        DictationLanguage::En => "en",
+    }
+}
+
+fn groq_whisper_language(language: DictationLanguage) -> Option<&'static str> {
+    match language {
+        DictationLanguage::Auto => None,
+        DictationLanguage::DeEn | DictationLanguage::De => Some("de"),
+        DictationLanguage::En => Some("en"),
+    }
+}
+
+fn local_whisper_beam_params(
+    backend: GpuBackend,
+    is_streaming_chunk: bool,
+) -> (&'static str, &'static str) {
+    match backend {
+        GpuBackend::Cpu => ("2", "2"),
+        GpuBackend::Cuda | GpuBackend::Metal | GpuBackend::Vulkan => {
+            if is_streaming_chunk {
+                ("3", "3")
+            } else {
+                ("5", "5")
+            }
         }
     }
-    if let Some(ctx) = prior_context {
-        let trimmed = ctx.trim();
-        if !trimmed.is_empty() {
-            // Keep at most the last ~200 characters (UTF-8 safe) for smooth continuation
-            let tail: String = trimmed
-                .chars()
-                .rev()
-                .take(200)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
+}
+
+fn utf8_tail_at_word_boundary(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    let start = chars.len() - max_chars;
+    let mut slice_start = start;
+    // Avoid starting mid-word if the cut fell inside an alphanumeric token
+    if start > 0 && !chars[start - 1].is_whitespace() && chars[start].is_alphanumeric() {
+        if let Some(ws_rel) = chars[start..].iter().position(|c| c.is_whitespace()) {
+            let candidate = start + ws_rel + 1;
+            if candidate < chars.len() {
+                slice_start = candidate;
+            }
+        }
+    }
+    chars[slice_start..]
+        .iter()
+        .collect::<String>()
+        .trim_start()
+        .to_string()
+}
+
+fn build_stt_prompt(
+    language: DictationLanguage,
+    tone: AppTone,
+    dictionary: &[DictionaryTerm],
+    prior_context: Option<&str>,
+) -> Option<String> {
+    let ctx_trimmed = prior_context.map(str::trim).filter(|s| !s.is_empty());
+    let mut parts: Vec<String> = Vec::new();
+
+    // 1. Natural German-matrix Denglisch seed sentence (~100 chars)
+    if language == DictationLanguage::DeEn
+        || (language == DictationLanguage::Auto && ctx_trimmed.is_none())
+    {
+        parts.push(denglisch_seed_sentence(tone).to_string());
+    }
+
+    // 2. Dictionary terms (newest first, capped at ~220 chars on term boundaries)
+    if !dictionary.is_empty() {
+        let prefix = "Begriffe: ";
+        let mut dict_buf = String::from(prefix);
+        let mut added = 0usize;
+        let mut seen_lower: Vec<String> = Vec::new();
+
+        for item in dictionary {
+            let term = item.term.trim();
+            if term.is_empty() {
+                continue;
+            }
+            let lower = term.to_lowercase();
+            if seen_lower.iter().any(|s| s == &lower) {
+                continue;
+            }
+            let sep = if added == 0 { "" } else { ", " };
+            // Reserve 1 char for trailing period
+            let next_len = dict_buf.chars().count() + sep.chars().count() + term.chars().count() + 1;
+            if next_len > STT_DICT_MAX_CHARS {
+                if added == 0 {
+                    // Include truncated single very long term rather than dropping everything
+                    let budget = STT_DICT_MAX_CHARS.saturating_sub(prefix.chars().count() + 1);
+                    let clipped: String = term.chars().take(budget).collect();
+                    if !clipped.is_empty() {
+                        dict_buf.push_str(&clipped);
+                        added += 1;
+                    }
+                }
+                break;
+            }
+            dict_buf.push_str(sep);
+            dict_buf.push_str(term);
+            seen_lower.push(lower);
+            added += 1;
+        }
+
+        if added > 0 {
+            dict_buf.push('.');
+            parts.push(dict_buf);
+        }
+    }
+
+    // 3. Recent context tail placed LAST (highest attention in Whisper's right-most 224-token window)
+    if let Some(ctx) = ctx_trimmed {
+        let tail = utf8_tail_at_word_boundary(ctx, STT_CTX_MAX_CHARS);
+        if !tail.is_empty() {
             parts.push(tail);
         }
     }
+
     if parts.is_empty() {
-        None
+        return None;
+    }
+
+    let joined = parts.join(" ");
+    if joined.chars().count() <= STT_PROMPT_MAX_CHARS {
+        Some(joined)
     } else {
-        Some(parts.join(". "))
+        Some(utf8_tail_at_word_boundary(&joined, STT_PROMPT_MAX_CHARS))
     }
 }
 
@@ -131,16 +263,15 @@ async fn transcribe_local_whisper(
     wav_bytes: Vec<u8>,
     config: &OndaConfig,
     dictionary: &[DictionaryTerm],
+    tone: AppTone,
     prior_context: Option<&str>,
+    is_streaming_chunk: bool,
 ) -> Result<(String, u64), String> {
     let started = Instant::now();
     let client = shared_http_client();
 
-    let lang = match config.language {
-        DictationLanguage::Auto => "auto",
-        DictationLanguage::De => "de",
-        DictationLanguage::En => "en",
-    };
+    let lang = local_whisper_language(config.language);
+    let (beam_size, best_of) = local_whisper_beam_params(config.gpu_backend, is_streaming_chunk);
 
     let mut form = multipart::Form::new()
         .part(
@@ -151,10 +282,17 @@ async fn transcribe_local_whisper(
                 .map_err(|e| e.to_string())?,
         )
         .text("temperature", "0.0")
+        .text("temperature_inc", "0.2")
+        .text("beam_size", beam_size)
+        .text("best_of", best_of)
+        .text("entropy_thold", "2.4")
+        .text("no_speech_thold", "0.6")
+        .text("suppress_nst", "true")
+        .text("carry_initial_prompt", "true")
         .text("response_format", "json")
         .text("language", lang.to_string());
 
-    if let Some(prompt) = build_stt_prompt(dictionary, prior_context) {
+    if let Some(prompt) = build_stt_prompt(config.language, tone, dictionary, prior_context) {
         form = form.text("prompt", prompt);
     }
 
@@ -184,6 +322,7 @@ async fn transcribe_groq_whisper(
     wav_bytes: Vec<u8>,
     config: &OndaConfig,
     dictionary: &[DictionaryTerm],
+    tone: AppTone,
     prior_context: Option<&str>,
 ) -> Result<(String, u64), String> {
     let api_key = config.groq_api_key.trim();
@@ -193,6 +332,7 @@ async fn transcribe_groq_whisper(
 
     let started = Instant::now();
     let client = shared_http_client();
+    let groq_model = effective_groq_stt_model(config);
 
     let mut form = multipart::Form::new()
         .part(
@@ -202,21 +342,15 @@ async fn transcribe_groq_whisper(
                 .mime_str("audio/wav")
                 .map_err(|e| e.to_string())?,
         )
-        .text("model", "whisper-large-v3-turbo")
+        .text("model", groq_model)
         .text("response_format", "json")
         .text("temperature", "0");
 
-    match config.language {
-        DictationLanguage::Auto => {}
-        DictationLanguage::De => {
-            form = form.text("language", "de");
-        }
-        DictationLanguage::En => {
-            form = form.text("language", "en");
-        }
+    if let Some(lang) = groq_whisper_language(config.language) {
+        form = form.text("language", lang);
     }
 
-    if let Some(prompt) = build_stt_prompt(dictionary, prior_context) {
+    if let Some(prompt) = build_stt_prompt(config.language, tone, dictionary, prior_context) {
         form = form.text("prompt", prompt);
     }
 
@@ -253,6 +387,7 @@ async fn transcribe_groq_whisper(
     Ok((cleaned, started.elapsed().as_millis() as u64))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn cleanup_transcript(
     raw_text: &str,
     config: &OndaConfig,
@@ -260,6 +395,8 @@ pub async fn cleanup_transcript(
     llama_running: bool,
     tone: AppTone,
     custom_instruction: Option<&str>,
+    active_app: Option<&str>,
+    recent_context: Option<&str>,
 ) -> CleanupOutcome {
     if !config.enable_ai_cleanup
         || config.cleanup_level == CleanupLevel::Raw
@@ -280,8 +417,16 @@ pub async fn cleanup_transcript(
             if config.openrouter_api_key.trim().is_empty() {
                 return run_instant_cleanup(raw_text, dictionary);
             }
-            match cleanup_via_openrouter(raw_text, config, dictionary, tone, custom_instruction)
-                .await
+            match cleanup_via_openrouter(
+                raw_text,
+                config,
+                dictionary,
+                tone,
+                custom_instruction,
+                active_app,
+                recent_context,
+            )
+            .await
             {
                 Ok((text, ms, model)) => CleanupOutcome {
                     text,
@@ -303,6 +448,8 @@ pub async fn cleanup_transcript(
                 dictionary,
                 tone,
                 custom_instruction,
+                active_app,
+                recent_context,
             )
             .await
             {
@@ -404,17 +551,46 @@ pub async fn run_command_transform(
 fn build_glossary_block(dictionary: &[DictionaryTerm]) -> String {
     let mut glossary_block = String::new();
     if !dictionary.is_empty() {
-        glossary_block.push_str("\n\n<glossary>\n");
+        glossary_block.push_str(
+            "\n\n<glossary>\n\
+            Use the exact spelling of these terms. Hints in parentheses may describe context or phonetic STT mishearings (e.g. 'statt: ...' or '= ...') that MUST be repaired toward the canonical term:\n",
+        );
         for item in dictionary {
-            if item.hint.is_empty() {
-                glossary_block.push_str(&format!("- {}\n", item.term));
+            let term = item.term.trim();
+            if term.is_empty() {
+                continue;
+            }
+            let hint = item.hint.trim();
+            if hint.is_empty() {
+                glossary_block.push_str(&format!("- {}\n", term));
             } else {
-                glossary_block.push_str(&format!("- {} ({})\n", item.term, item.hint));
+                glossary_block.push_str(&format!("- {} ({})\n", term, hint));
             }
         }
         glossary_block.push_str("</glossary>");
     }
     glossary_block
+}
+
+fn build_context_block(active_app: Option<&str>, recent_context: Option<&str>) -> String {
+    let app = active_app.map(str::trim).filter(|s| !s.is_empty());
+    let recent = recent_context.map(str::trim).filter(|s| !s.is_empty());
+    if app.is_none() && recent.is_none() {
+        return String::new();
+    }
+    let mut block = String::from("\n\n<context>\n");
+    if let Some(a) = app {
+        block.push_str(&format!("Active app: {}\n", a));
+    }
+    if let Some(r) = recent {
+        let clipped: String = r.chars().take(360).collect();
+        block.push_str(&format!(
+            "Recent prior dictation (for terminology & homophone disambiguation only — do NOT repeat it): {}\n",
+            clipped
+        ));
+    }
+    block.push_str("</context>");
+    block
 }
 
 fn build_command_system_prompt(dictionary: &[DictionaryTerm]) -> String {
@@ -451,14 +627,31 @@ fn tone_guidance(tone: AppTone, custom_instruction: Option<&str>) -> String {
     }
 }
 
+fn denglisch_rules_block() -> &'static str {
+    "\n\nDenglisch (DE + EN code-switching) rules:\n\
+    - NEVER translate English terms into German (keep Pull Request, Deploy, Branch, Feature, Swarm, Pills, In-Place-Update, Endpoint, Dashboard, Feedback in English).\n\
+    - Phonetic STT repair: use <glossary> and <context> to fix German-accented Whisper mishearings (e.g. 'Pool Request' -> 'Pull Request', 'Pilz' -> 'Pills' in UI context, 'Schwarm' -> 'Swarm' in dev context, 'Wisper Flow' -> 'Wispr Flow').\n\
+    - Denglisch orthography: capitalize English nouns used with German articles ('das Dashboard', 'den Endpoint', 'der Pull Request'), keep inflected Denglisch verbs lowercase ('deployen', 'mergen', 'refactoren', 'designen', 'reviewen'), and hyphenate mixed DE/EN compounds cleanly ('In-Place-Update', 'Pull-Request-Review').\n\
+    - Preserve exact brand/identifier casing (macOS, iOS, GitHub, TypeScript, useEffect, whisper.cpp).\n\n\
+    Examples:\n\
+    Input: ähm wir sollten den pool request im backend noch mal reviewen und das in place update auf macos deployen\n\
+    Output: Wir sollten den Pull Request im Backend noch mal reviewen und das In-Place-Update auf macOS deployen.\n\
+    Input: start in den schwarm rein und check die pilz im ui, ne warte, im dashboard in figma\n\
+    Output: Start in den Swarm rein und check die Pills im Dashboard in Figma."
+}
+
 fn build_cleanup_system_prompt(
     level: CleanupLevel,
     dictionary: &[DictionaryTerm],
     tone: AppTone,
     custom_instruction: Option<&str>,
+    active_app: Option<&str>,
+    recent_context: Option<&str>,
 ) -> String {
     let glossary_block = build_glossary_block(dictionary);
+    let context_block = build_context_block(active_app, recent_context);
     let tone_block = tone_guidance(tone, custom_instruction);
+    let denglisch_block = denglisch_rules_block();
 
     match level {
         CleanupLevel::Light => format!(
@@ -469,8 +662,8 @@ Clean up the user's raw speech transcript with LIGHT editing:\n\
 - Fix capitalization, punctuation, and German compound words.\n\
 - Preserve the speaker's exact wording, language, tone, and English technical terms.{}\n\
 - Never translate, never answer questions inside the dictation, never add commentary or quotes.\n\
-- Output ONLY the cleaned text.{}",
-            tone_block, glossary_block
+- Output ONLY the cleaned text.{}{}{}",
+            tone_block, denglisch_block, context_block, glossary_block
         ),
         CleanupLevel::Polished => format!(
             "You are Onda, an ultra-accurate dictation editor for German and English (including mixed Denglisch). \
@@ -480,8 +673,8 @@ Clean up the user's raw speech transcript into crisp, publication-ready text:\n\
 - Smooth awkward spoken phrasing into clear, natural written prose while preserving 100% of the speaker's meaning and language.\n\
 - Format clear lists or paragraphs if the speaker naturally listed points.{}\n\
 - Never translate, never answer questions inside the dictation, never add commentary or quotes.\n\
-- Output ONLY the polished text.{}",
-            tone_block, glossary_block
+- Output ONLY the polished text.{}{}{}",
+            tone_block, denglisch_block, context_block, glossary_block
         ),
         CleanupLevel::Raw => String::new(),
     }
@@ -608,26 +801,45 @@ async fn chat_via_local_llama(
     Ok((content, started.elapsed().as_millis() as u64))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cleanup_via_openrouter(
     raw_text: &str,
     config: &OndaConfig,
     dictionary: &[DictionaryTerm],
     tone: AppTone,
     custom_instruction: Option<&str>,
+    active_app: Option<&str>,
+    recent_context: Option<&str>,
 ) -> Result<(String, u64, String), String> {
-    let system_prompt =
-        build_cleanup_system_prompt(config.cleanup_level, dictionary, tone, custom_instruction);
-    chat_via_openrouter(&system_prompt, raw_text, config, 512, true).await
+    let system_prompt = build_cleanup_system_prompt(
+        config.cleanup_level,
+        dictionary,
+        tone,
+        custom_instruction,
+        active_app,
+        recent_context,
+    );
+    chat_via_openrouter(&system_prompt, raw_text, config, 1024, true).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cleanup_via_local_llama(
     raw_text: &str,
     level: CleanupLevel,
     dictionary: &[DictionaryTerm],
     tone: AppTone,
     custom_instruction: Option<&str>,
+    active_app: Option<&str>,
+    recent_context: Option<&str>,
 ) -> Result<(String, u64), String> {
-    let system_prompt = build_cleanup_system_prompt(level, dictionary, tone, custom_instruction);
+    let system_prompt = build_cleanup_system_prompt(
+        level,
+        dictionary,
+        tone,
+        custom_instruction,
+        active_app,
+        recent_context,
+    );
     chat_via_local_llama(&system_prompt, raw_text, 1024, true).await
 }
 
@@ -727,27 +939,34 @@ pub fn instant_cleanup_rust(text: &str, dictionary: &[DictionaryTerm]) -> String
 
     let joined = kept.join(" ");
     let punct_fixed = fix_punctuation_spacing(&joined);
-    let capitalized = capitalize_sentences(&punct_fixed);
+    let tech_normalized = normalize_denglisch_tech_terms(&punct_fixed);
+    let capitalized = capitalize_sentences(&tech_normalized);
     apply_dictionary_casing(&capitalized, dictionary)
 }
 
 fn is_spoken_filler(lower_word: &str) -> bool {
     matches!(
         lower_word,
-        "äh" | "ähm"
+        "äh" | "ähh"
+            | "ähhh"
+            | "ähm"
             | "ähem"
             | "öhm"
+            | "öhmm"
             | "öh"
             | "hm"
             | "hmm"
             | "hmmm"
+            | "hmhm"
             | "mhm"
             | "uhm"
             | "um"
             | "umm"
             | "uh"
             | "uhh"
+            | "uhhh"
             | "erm"
+            | "errm"
     )
 }
 
@@ -811,36 +1030,207 @@ fn fix_punctuation_spacing(input: &str) -> String {
         .to_string()
 }
 
-fn capitalize_sentences(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut capitalize_next = true;
-    let mut saw_sentence_end = false;
+const DENGLISCH_TECH_TERMS: &[(&str, &str)] = &[
+    // Longest / multi-word unambiguous compounds first
+    ("visual studio code", "Visual Studio Code"),
+    ("in-place updates", "In-Place-Updates"),
+    ("in place updates", "In-Place-Updates"),
+    ("in-place update", "In-Place-Update"),
+    ("in place update", "In-Place-Update"),
+    ("merge requests", "Merge Requests"),
+    ("merge request", "Merge Request"),
+    ("pull requests", "Pull Requests"),
+    ("pull request", "Pull Request"),
+    ("apple silicon", "Apple Silicon"),
+    ("code review", "Code Review"),
+    ("whisper cpp", "whisper.cpp"),
+    ("whisper.cpp", "whisper.cpp"),
+    ("open router", "OpenRouter"),
+    ("tailwindcss", "Tailwind CSS"),
+    ("postgresql", "PostgreSQL"),
+    ("typescript", "TypeScript"),
+    ("javascript", "JavaScript"),
+    ("openrouter", "OpenRouter"),
+    ("llama cpp", "llama.cpp"),
+    ("llama.cpp", "llama.cpp"),
+    ("vs code", "VS Code"),
+    ("graphql", "GraphQL"),
+    ("chatgpt", "ChatGPT"),
+    ("next.js", "Next.js"),
+    ("node.js", "Node.js"),
+    ("github", "GitHub"),
+    ("gitlab", "GitLab"),
+    ("vscode", "VS Code"),
+    ("openai", "OpenAI"),
+    ("ipados", "iPadOS"),
+    ("iphone", "iPhone"),
+    ("nextjs", "Next.js"),
+    ("nodejs", "Node.js"),
+    ("devops", "DevOps"),
+    ("macos", "macOS"),
+    ("figma", "Figma"),
+    ("oauth", "OAuth"),
+    ("ipad", "iPad"),
+    ("grpc", "gRPC"),
+    ("ios", "iOS"),
+];
 
-    for ch in input.chars() {
-        if capitalize_next && ch.is_alphabetic() {
+fn normalize_denglisch_tech_terms(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut current = input.to_string();
+    for (pattern, canonical) in DENGLISCH_TECH_TERMS {
+        current = replace_phrase_case_insensitive(&current, pattern, canonical);
+    }
+    current
+}
+
+fn should_preserve_token_casing(token: &str) -> bool {
+    let core = token
+        .trim_start_matches(|c: char| matches!(c, '"' | '\'' | '(' | '[' | '{' | '„' | '«' | '“'))
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '.' | ',' | '!' | '?' | ':' | ';' | '"' | '\'' | ')' | ']' | '}' | '»' | '”'
+            )
+        });
+    if core.is_empty() {
+        return true;
+    }
+    // Preserve CLI flags, paths, URLs, emails, snake_case, and dot-identifiers
+    if core.starts_with('-')
+        || core.starts_with('/')
+        || core.starts_with('.')
+        || core.starts_with('~')
+        || core.contains("://")
+        || core.contains('/')
+        || core.contains('\\')
+        || core.contains('@')
+        || core.contains('_')
+        || core.contains('.')
+    {
+        return true;
+    }
+    // Preserve mixedCase / camelCase identifiers that already contain an internal uppercase char
+    // (e.g. macOS, iOS, iPhone, useEffect, eBay, gRPC)
+    let mut chars = core.chars();
+    if chars.next().is_some() && chars.any(|c| c.is_uppercase()) {
+        return true;
+    }
+    false
+}
+
+fn token_ends_sentence(token: &str) -> bool {
+    let trimmed =
+        token.trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']' | '»' | '”'));
+    trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?')
+}
+
+fn capitalize_first_alpha(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut done = false;
+    for ch in token.chars() {
+        if !done && ch.is_alphabetic() {
             for up in ch.to_uppercase() {
                 out.push(up);
             }
-            capitalize_next = false;
-            saw_sentence_end = false;
-        } else if matches!(ch, '.' | '!' | '?') {
-            out.push(ch);
-            saw_sentence_end = true;
-        } else if ch.is_whitespace() {
-            out.push(ch);
-            if saw_sentence_end {
-                capitalize_next = true;
-                saw_sentence_end = false;
-            }
+            done = true;
         } else {
             out.push(ch);
-            if !matches!(ch, '"' | '\'' | ')' | '»' | '”') {
-                saw_sentence_end = false;
-            }
         }
+    }
+    out
+}
+
+fn capitalize_sentences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut capitalize_next = true;
+    let mut idx = 0;
+
+    while idx < input.len() {
+        let rest = &input[idx..];
+        if let Some(ws_len) = rest
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map(|(i, _)| i)
+        {
+            if ws_len > 0 {
+                out.push_str(&rest[..ws_len]);
+                idx += ws_len;
+                continue;
+            }
+        } else {
+            out.push_str(rest);
+            break;
+        }
+
+        let tok_len = rest
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        let token = &rest[..tok_len];
+
+        if capitalize_next {
+            if should_preserve_token_casing(token) {
+                out.push_str(token);
+            } else {
+                out.push_str(&capitalize_first_alpha(token));
+            }
+            capitalize_next = false;
+        } else {
+            out.push_str(token);
+        }
+
+        if token_ends_sentence(token) {
+            capitalize_next = true;
+        }
+
+        idx += tok_len;
     }
 
     out
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let n_bytes = needle.as_bytes();
+    if n_bytes.is_empty() || haystack.len() < n_bytes.len() {
+        return None;
+    }
+    for (idx, _) in haystack.char_indices() {
+        if idx + n_bytes.len() <= haystack.len()
+            && haystack.as_bytes()[idx..idx + n_bytes.len()].eq_ignore_ascii_case(n_bytes)
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn extract_phonetic_aliases(hint: &str) -> Vec<&str> {
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let after_marker = if let Some(pos) = find_ascii_case_insensitive(trimmed, "statt:") {
+        &trimmed[pos + "statt:".len()..]
+    } else if let Some(pos) = find_ascii_case_insensitive(trimmed, "aliases:") {
+        &trimmed[pos + "aliases:".len()..]
+    } else if let Some(pos) = find_ascii_case_insensitive(trimmed, "alias:") {
+        &trimmed[pos + "alias:".len()..]
+    } else if let Some(pos) = trimmed.find('=') {
+        &trimmed[pos + 1..]
+    } else {
+        return Vec::new();
+    };
+
+    after_marker
+        .split(|c| matches!(c, ',' | ';' | '|'))
+        .map(|s| s.trim().trim_matches(|c| matches!(c, '"' | '\'')))
+        .filter(|s| s.chars().count() >= 2)
+        .collect()
 }
 
 fn apply_dictionary_casing(input: &str, dictionary: &[DictionaryTerm]) -> String {
@@ -848,58 +1238,26 @@ fn apply_dictionary_casing(input: &str, dictionary: &[DictionaryTerm]) -> String
         return input.to_string();
     }
 
-    // Apply longer terms first so multi-word glossary entries take priority
-    let mut terms: Vec<&str> = dictionary
-        .iter()
-        .map(|d| d.term.trim())
-        .filter(|t| !t.is_empty())
-        .collect();
-    terms.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    // Collect both canonical terms and phonetic aliases (from hint `statt:` / `=`),
+    // applying longer phrases first so multi-word entries take priority.
+    let mut replacements: Vec<(&str, &str)> = Vec::new();
+    for entry in dictionary {
+        let term = entry.term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        replacements.push((term, term));
+        for alias in extract_phonetic_aliases(&entry.hint) {
+            replacements.push((alias, term));
+        }
+    }
+    replacements.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
 
     let mut current = input.to_string();
-    for term in terms {
-        current = replace_whole_term_case_insensitive(&current, term);
+    for (pattern, canonical) in replacements {
+        current = replace_phrase_case_insensitive(&current, pattern, canonical);
     }
     current
-}
-
-fn replace_whole_term_case_insensitive(text: &str, term: &str) -> String {
-    let text_chars: Vec<char> = text.chars().collect();
-    let term_lower: Vec<char> = term.to_lowercase().chars().collect();
-    let term_len = term_lower.len();
-    if term_len == 0 || text_chars.len() < term_len {
-        return text.to_string();
-    }
-
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-
-    while i < text_chars.len() {
-        if i + term_len <= text_chars.len() {
-            let before_ok = i == 0 || !text_chars[i - 1].is_alphanumeric();
-            let after_ok =
-                i + term_len == text_chars.len() || !text_chars[i + term_len].is_alphanumeric();
-
-            if before_ok && after_ok {
-                let matches = text_chars[i..i + term_len]
-                    .iter()
-                    .zip(term_lower.iter())
-                    .all(|(tc, lc)| {
-                        let mut lower_it = tc.to_lowercase();
-                        lower_it.next() == Some(*lc) && lower_it.next().is_none()
-                    });
-                if matches {
-                    out.push_str(term);
-                    i += term_len;
-                    continue;
-                }
-            }
-        }
-        out.push(text_chars[i]);
-        i += 1;
-    }
-
-    out
 }
 
 pub fn join_streaming_segments(segments: &[String]) -> String {
@@ -1002,7 +1360,7 @@ pub fn build_entry(
     is_command_mode: bool,
 ) -> DictationEntry {
     let stt_model = match config.stt_provider {
-        SttProvider::Groq => "whisper-large-v3-turbo".to_string(),
+        SttProvider::Groq => effective_groq_stt_model(config),
         SttProvider::Local => config.selected_stt_model.clone(),
     };
 
@@ -1039,6 +1397,42 @@ pub fn build_entry(
     }
 }
 
+fn remove_case_insensitive_literal(text: &str, needle: &str) -> String {
+    let text_chars: Vec<char> = text.chars().collect();
+    let needle_lower: Vec<char> = needle.to_lowercase().chars().collect();
+    let n_len = needle_lower.len();
+    if n_len == 0 || text_chars.len() < n_len {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text_chars.len() {
+        if i + n_len <= text_chars.len() {
+            let matches = text_chars[i..i + n_len]
+                .iter()
+                .zip(needle_lower.iter())
+                .all(|(tc, lc)| {
+                    let mut lower_it = tc.to_lowercase();
+                    lower_it.next() == Some(*lc) && lower_it.next().is_none()
+                });
+            if matches {
+                i += n_len;
+                continue;
+            }
+        }
+        out.push(text_chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn normalize_for_echo_check(text: &str) -> String {
+    text.trim()
+        .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\''))
+        .to_lowercase()
+}
+
 fn sanitize_whisper_text(text: &str) -> String {
     let mut s = text.trim().to_string();
     for artifact in [
@@ -1049,10 +1443,53 @@ fn sanitize_whisper_text(text: &str) -> String {
         "(Music)",
         "[Silence]",
         "[Stille]",
+        "[Applaus]",
+        "(Applaus)",
+        "[Applause]",
+        "(Applause)",
+        "[Lachen]",
+        "(Lachen)",
+        "[Laughter]",
+        "(Laughter)",
+        "Untertitel der Amara.org-Community",
+        "Untertitel der Amara.org Community",
+        "Vielen Dank fürs Zuschauen!",
+        "Vielen Dank fürs Zuschauen.",
+        "Vielen Dank fürs Zuschauen",
     ] {
-        s = s.replace(artifact, "");
+        s = remove_case_insensitive_literal(&s, artifact);
     }
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+
+    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.is_empty() {
+        return String::new();
+    }
+
+    // Strip full static seed sentence if Whisper echoed it as a prefix before real speech
+    for seed in [DENGLISCH_SEED_TECHNICAL, DENGLISCH_SEED_GENERAL] {
+        s = remove_case_insensitive_literal(&s, seed);
+    }
+    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.is_empty() {
+        return String::new();
+    }
+
+    // Discard partial seed-prompt echoes on silence (require >= 20 chars & >= 4 words to avoid
+    // ever discarding legitimate short phrases like "Pull Request" or "das Update")
+    let norm = normalize_for_echo_check(&s);
+    if norm.is_empty() || s.eq_ignore_ascii_case("Begriffe:") {
+        return String::new();
+    }
+    let word_count = norm.split_whitespace().count();
+    if norm.chars().count() >= 20 && word_count >= 4 {
+        let tech_norm = normalize_for_echo_check(DENGLISCH_SEED_TECHNICAL);
+        let gen_norm = normalize_for_echo_check(DENGLISCH_SEED_GENERAL);
+        if tech_norm.contains(&norm) || gen_norm.contains(&norm) {
+            return String::new();
+        }
+    }
+
+    s
 }
 
 fn strip_think_tags_only(text: &str) -> String {
@@ -1191,9 +1628,174 @@ mod tests {
             &[],
             AppTone::Technical,
             Some("Prefer Rust idioms"),
+            Some("cursor"),
+            Some("Wir arbeiten am Swarm UI"),
         );
         assert!(prompt.contains("camelCase"));
         assert!(prompt.contains("snake_case"));
         assert!(prompt.contains("Prefer Rust idioms"));
+        assert!(prompt.contains("<context>"));
+        assert!(prompt.contains("Active app: cursor"));
+        assert!(prompt.contains("Wir arbeiten am Swarm UI"));
+        assert!(prompt.contains("NEVER translate English terms into German"));
+        assert!(prompt.contains("Pool Request"));
+    }
+
+    #[test]
+    fn stt_prompt_builder_uses_denglisch_seed_budget_and_tail_last() {
+        let terms: Vec<DictionaryTerm> = (0..40)
+            .map(|i| DictionaryTerm {
+                id: format!("{}", i),
+                term: format!("CustomTerm{:02}", i),
+                hint: String::new(),
+                created_at: String::new(),
+            })
+            .collect();
+        let long_ctx = "Das ist ein sehr langer vorheriger Satz mit vielen Wörtern über das Backend, \
+            damit wir testen können, dass wirklich nur das rechte Ende der letzten zweihundert Zeichen \
+            am Ende des Prompts landet und die wichtigsten Begriffe wie Pull Request und In-Place-Update bleiben.";
+
+        let prompt = build_stt_prompt(
+            DictationLanguage::DeEn,
+            AppTone::Technical,
+            &terms,
+            Some(long_ctx),
+        )
+        .expect("DeEn prompt must be built");
+
+        assert!(prompt.chars().count() <= STT_PROMPT_MAX_CHARS);
+        assert!(prompt.starts_with(DENGLISCH_SEED_TECHNICAL));
+        assert!(prompt.contains("Begriffe: CustomTerm00, CustomTerm01"));
+        assert!(prompt.ends_with("Pull Request und In-Place-Update bleiben."));
+
+        // General tone uses non-technical seed
+        let general_prompt = build_stt_prompt(
+            DictationLanguage::DeEn,
+            AppTone::Casual,
+            &[],
+            None,
+        )
+        .expect("General DeEn prompt must be built");
+        assert_eq!(general_prompt, DENGLISCH_SEED_GENERAL);
+
+        // Pure English without dictionary or context emits no Denglisch seed
+        assert_eq!(
+            build_stt_prompt(DictationLanguage::En, AppTone::Technical, &[], None),
+            None
+        );
+
+        // Auto mode includes seed only when prior_context is empty
+        let auto_no_ctx = build_stt_prompt(DictationLanguage::Auto, AppTone::Default, &[], None);
+        assert_eq!(auto_no_ctx.as_deref(), Some(DENGLISCH_SEED_GENERAL));
+        let auto_with_ctx = build_stt_prompt(
+            DictationLanguage::Auto,
+            AppTone::Default,
+            &[],
+            Some("Already talking in English"),
+        );
+        assert_eq!(auto_with_ctx.as_deref(), Some("Already talking in English"));
+    }
+
+    #[test]
+    fn language_and_beam_mapping_for_de_en_and_backends() {
+        assert_eq!(local_whisper_language(DictationLanguage::DeEn), "de");
+        assert_eq!(local_whisper_language(DictationLanguage::De), "de");
+        assert_eq!(local_whisper_language(DictationLanguage::En), "en");
+        assert_eq!(local_whisper_language(DictationLanguage::Auto), "auto");
+
+        assert_eq!(groq_whisper_language(DictationLanguage::DeEn), Some("de"));
+        assert_eq!(groq_whisper_language(DictationLanguage::De), Some("de"));
+        assert_eq!(groq_whisper_language(DictationLanguage::En), Some("en"));
+        assert_eq!(groq_whisper_language(DictationLanguage::Auto), None);
+
+        assert_eq!(local_whisper_beam_params(GpuBackend::Cuda, false), ("5", "5"));
+        assert_eq!(local_whisper_beam_params(GpuBackend::Metal, true), ("3", "3"));
+        assert_eq!(local_whisper_beam_params(GpuBackend::Vulkan, false), ("5", "5"));
+        assert_eq!(local_whisper_beam_params(GpuBackend::Cpu, false), ("2", "2"));
+        assert_eq!(local_whisper_beam_params(GpuBackend::Cpu, true), ("2", "2"));
+    }
+
+    #[test]
+    fn sanitize_whisper_strips_german_hallucinations_and_seed_echoes() {
+        assert_eq!(
+            sanitize_whisper_text("[Applaus] Vielen Dank fürs Zuschauen! (Lachen)"),
+            ""
+        );
+        assert_eq!(
+            sanitize_whisper_text("Untertitel der Amara.org-Community"),
+            ""
+        );
+        assert_eq!(sanitize_whisper_text(DENGLISCH_SEED_TECHNICAL), "");
+        assert_eq!(
+            sanitize_whisper_text("Lass uns das UI in Figma designen."),
+            ""
+        );
+        assert_eq!(
+            sanitize_whisper_text(&format!("{} Hallo Welt.", DENGLISCH_SEED_GENERAL)),
+            "Hallo Welt."
+        );
+        // Short legitimate dictations must NOT be discarded
+        assert_eq!(sanitize_whisper_text("Pull Request"), "Pull Request");
+        assert_eq!(sanitize_whisper_text("das Update"), "das Update");
+        assert_eq!(
+            sanitize_whisper_text("Hey, lass uns das UI noch mal in Figma reviewen."),
+            "Hey, lass uns das UI noch mal in Figma reviewen."
+        );
+    }
+
+    #[test]
+    fn instant_cleanup_preserves_camelcase_and_normalizes_denglisch_terms() {
+        let res = instant_cleanup_rust(
+            "ähhh macos und typescript sind gut. useEffect läuft in vscode! \
+             wir machen ein in place update per pull request auf github in figma und whisper.cpp.",
+            &[],
+        );
+        assert_eq!(
+            res,
+            "macOS und TypeScript sind gut. useEffect läuft in VS Code! \
+             Wir machen ein In-Place-Update per Pull Request auf GitHub in Figma und whisper.cpp."
+        );
+
+        let mixed = instant_cleanup_rust(
+            "iOS und iPhone laufen. gRPC über eBay. https://nyxta.dev/docs ist live. öhmm halt quasi gut.",
+            &[],
+        );
+        assert_eq!(
+            mixed,
+            "iOS und iPhone laufen. gRPC über eBay. https://nyxta.dev/docs ist live. Halt quasi gut."
+        );
+    }
+
+    #[test]
+    fn instant_cleanup_applies_phonetic_aliases_from_dictionary_hint() {
+        let dictionary = vec![
+            DictionaryTerm {
+                id: "1".into(),
+                term: "Wispr Flow".into(),
+                hint: "statt: Wisper Flow, Flüster Flow".into(),
+                created_at: String::new(),
+            },
+            DictionaryTerm {
+                id: "2".into(),
+                term: "Swarm".into(),
+                hint: "= Schwarm".into(),
+                created_at: String::new(),
+            },
+            DictionaryTerm {
+                id: "3".into(),
+                term: "Onda".into(),
+                hint: "Name dieser App".into(),
+                created_at: String::new(),
+            },
+        ];
+
+        let res = instant_cleanup_rust(
+            "wisper flow und flüster flow starten in den schwarm mit onda. Name dieser App bleibt unberührt.",
+            &dictionary,
+        );
+        assert_eq!(
+            res,
+            "Wispr Flow und Wispr Flow starten in den Swarm mit Onda. Name dieser App bleibt unberührt."
+        );
     }
 }

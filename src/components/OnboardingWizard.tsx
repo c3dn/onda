@@ -8,6 +8,7 @@ import {
   Cpu,
   Download,
   Keyboard,
+  Languages,
   Loader2,
   Lock,
   Mic,
@@ -20,6 +21,7 @@ import type {
   AudioLevelPayload,
   CleanupProvider,
   DictationEntry,
+  DictationLanguage,
   DownloadProgress,
   EngineStatus,
   HardwareInfo,
@@ -44,6 +46,33 @@ interface OnboardingWizardProps {
 
 type SpeedProfile = "hybrid" | "local" | "ultralight";
 
+const LANGUAGE_OPTIONS: {
+  value: DictationLanguage;
+  label: string;
+  hint: string;
+}[] = [
+  {
+    value: "de-en",
+    label: "Denglisch (DE + EN)",
+    hint: "Hält deutsche Grammatik & Umlaute stabil und behält englische Fach- und Tech-Begriffe sauber bei.",
+  },
+  {
+    value: "auto",
+    label: "Auto",
+    hint: "Erkennt die gesprochene Sprache pro Aufnahme automatisch.",
+  },
+  {
+    value: "de",
+    label: "Deutsch",
+    hint: "Optimiert für rein deutschsprachige Diktate.",
+  },
+  {
+    value: "en",
+    label: "English",
+    hint: "Optimiert für rein englischsprachige Diktate.",
+  },
+];
+
 const OPENROUTER_MODELS = [
   { id: "google/gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite · Schnell" },
   { id: "openai/gpt-4.1-nano", label: "GPT-4.1 Nano · Präzise" },
@@ -51,7 +80,7 @@ const OPENROUTER_MODELS = [
 ];
 
 const SANDBOX_PROMPT =
-  "Hey, wir treffen uns morgen, ne warte, übermorgen um 14 Uhr wegen dem Onda Release.";
+  "Hey, lass uns das UI noch mal in Figma reviewen, ne warte, direkt als Pull Request deployen.";
 
 function getOnboardingHotkeyPresets(platform: string): { value: string; label: string }[] {
   return [
@@ -472,6 +501,13 @@ export function OnboardingWizard({
     });
   };
 
+  const updateLanguage = async (language: DictationLanguage) => {
+    await onConfigChange({
+      ...config,
+      language,
+    });
+  };
+
   const startSandboxRecording = async () => {
     if (holdingRecordRef.current) return;
     holdingRecordRef.current = true;
@@ -537,13 +573,15 @@ export function OnboardingWizard({
   const stepLabels = ["Speed-Profil", "Einrichtung", "Mikrofon & Hotkey", "Live-Sandbox"];
   const hotkeyPresets = getOnboardingHotkeyPresets(hardware.os);
   const formattedHotkey = formatHotkeyLabel(config.hotkey, hardware.os);
+  const activeLanguage: DictationLanguage = config.language || "de-en";
+  const activeLanguageOption =
+    LANGUAGE_OPTIONS.find((opt) => opt.value === activeLanguage) ?? LANGUAGE_OPTIONS[0];
 
   return (
     <div
       className="h-screen w-screen flex flex-col overflow-hidden"
       style={{
-        background:
-          "radial-gradient(64% 42% at 50% 0%, rgba(232, 164, 88, 0.055) 0%, transparent 72%), var(--bg-canvas)",
+        background: "var(--stage-ambient), var(--bg-canvas)",
         border: isMacOS() ? undefined : "1px solid var(--border-hairline)",
       }}
     >
@@ -578,22 +616,13 @@ export function OnboardingWizard({
           >
             <div className="flex items-center gap-1.5">
               {stepLabels.map((label, idx) => {
-                const active = idx === step;
-                const done = idx < step;
+                const state = idx === step ? "active" : idx < step ? "done" : "pending";
                 return (
                   <span
                     key={label}
                     title={label}
-                    className={`h-[2px] rounded-[2px] transition-[width,background-color] duration-200 ${
-                      active ? "w-7" : "w-4"
-                    }`}
-                    style={{
-                      background: active
-                        ? "var(--accent)"
-                        : done
-                          ? "var(--signal-ok)"
-                          : "var(--border-subtle)",
-                    }}
+                    className="onda-step-bar"
+                    data-state={state}
                   />
                 );
               })}
@@ -610,7 +639,7 @@ export function OnboardingWizard({
       />
 
       {/* Scrollable Setup Stage */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-8 py-8 flex flex-col">
+      <div className="flex-1 min-h-0 overflow-y-auto onda-scroll-fade-y px-8 py-8 flex flex-col">
       <main className="max-w-[740px] w-full mx-auto my-auto flex flex-col justify-center">
         {/* STEP 0: Speed-Profil & Hardware */}
         {step === 0 && (
@@ -618,18 +647,10 @@ export function OnboardingWizard({
             <div className="space-y-3.5">
               <div className="flex flex-wrap items-center gap-2.5">
                 <span
-                  className="inline-flex items-center gap-2 px-2.5 py-1 rounded-[4px] text-[11.5px] font-mono-num"
-                  style={{
-                    background: "var(--bg-surface)",
-                    border: "1px solid var(--border-hairline)",
-                    color: "var(--ink-secondary)",
-                  }}
+                  className="onda-panel inline-flex items-center gap-2 px-2.5 py-1 rounded-[6px] text-[11.5px] font-mono-num"
+                  style={{ color: "var(--ink-secondary)" }}
                 >
-                  <span
-                    className="w-1.5 h-1.5 rounded-[2px]"
-                    style={{ background: "var(--signal-ok)" }}
-                    aria-hidden="true"
-                  />
+                  <span className="onda-led onda-led-ok" aria-hidden="true" />
                   <Cpu
                     size={12}
                     strokeWidth={1.75}
@@ -638,11 +659,8 @@ export function OnboardingWizard({
                   />
                   <span>{gpuTelemetry}</span>
                 </span>
-                <span className="text-[12px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
-                  Onda line — immer on, komplett allein.
-                </span>
               </div>
-              <h1 className="font-editorial text-[46px] leading-[1.03] tracking-[-0.024em] m-0">
+              <h1 className="font-editorial text-[44px] leading-[1.03] tracking-[-0.024em] m-0">
                 Sprich frei. Sofort getippt.
               </h1>
               <p className="text-[14px] m-0 max-w-[60ch]" style={{ color: "var(--ink-secondary)" }}>
@@ -650,21 +668,18 @@ export function OnboardingWizard({
               </p>
             </div>
 
-            {/* 3 Flat Hairline-Separated Profiles */}
-            <div className="onda-hairline-t">
+            {/* 3 Studio Profile Surfaces */}
+            <div className="space-y-2.5">
               {/* Profile 1: Hybrid Instant */}
               <div
-                className={`onda-hairline-b py-4 px-3 -mx-3 rounded-[6px] transition-colors duration-150 ${
-                  profile === "hybrid"
-                    ? "bg-[var(--bg-surface)]"
-                    : "bg-transparent hover:bg-[var(--bg-surface)]"
-                }`}
+                className="onda-profile-row p-4"
+                data-selected={profile === "hybrid" ? "true" : "false"}
               >
                 <button
                   type="button"
                   onClick={() => setProfile("hybrid")}
                   aria-pressed={profile === "hybrid"}
-                  className="w-full text-left flex items-start justify-between gap-4 bg-transparent border-0 p-0 cursor-pointer transition-transform duration-100 active:scale-[0.98]"
+                  className="w-full text-left flex items-start justify-between gap-4 bg-transparent border-0 p-0 cursor-pointer transition-transform duration-100 active:scale-[0.99]"
                 >
                   <div className="flex items-start gap-3">
                     <span
@@ -672,13 +687,13 @@ export function OnboardingWizard({
                       style={{
                         border:
                           profile === "hybrid"
-                            ? "1.5px solid var(--ink-primary)"
+                            ? "1.5px solid var(--cta-bg)"
                             : "1.5px solid var(--border-emphasis)",
-                        background: profile === "hybrid" ? "var(--ink-primary)" : "transparent",
+                        background: profile === "hybrid" ? "var(--cta-bg)" : "transparent",
                       }}
                     >
                       {profile === "hybrid" && (
-                        <Check size={10} strokeWidth={2.5} style={{ color: "var(--bg-canvas)" }} />
+                        <Check size={10} strokeWidth={2.25} style={{ color: "var(--cta-ink)" }} aria-hidden="true" />
                       )}
                     </span>
                     <div className="space-y-1">
@@ -686,7 +701,7 @@ export function OnboardingWizard({
                         <span className="text-[14px] font-medium" style={{ color: "var(--ink-primary)" }}>
                           Hybrid Instant
                         </span>
-                        <span className="onda-tag onda-tag-accent">Empfohlen</span>
+                        <span className="onda-tag-accent">Empfohlen</span>
                       </div>
                       <p className="text-[13px] m-0 leading-relaxed max-w-[58ch]" style={{ color: "var(--ink-secondary)" }}>
                         Lokal Whisper Turbo auf deiner GPU kombiniert mit schnellem OpenRouter KI-Cleanup.
@@ -700,8 +715,8 @@ export function OnboardingWizard({
                 </button>
 
                 {profile === "hybrid" && (
-                  <div className="mt-4 pl-7 space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-[1fr_210px] gap-2.5">
+                  <div className="onda-well-sm p-3.5 mt-3.5 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-[1fr_268px] gap-2.5">
                       <input
                         type="password"
                         value={openrouterKey}
@@ -768,17 +783,14 @@ export function OnboardingWizard({
 
               {/* Profile 2: 100 % Lokal */}
               <div
-                className={`onda-hairline-b py-4 px-3 -mx-3 rounded-[6px] transition-colors duration-150 ${
-                  profile === "local"
-                    ? "bg-[var(--bg-surface)]"
-                    : "bg-transparent hover:bg-[var(--bg-surface)]"
-                }`}
+                className="onda-profile-row p-4"
+                data-selected={profile === "local" ? "true" : "false"}
               >
                 <button
                   type="button"
                   onClick={() => setProfile("local")}
                   aria-pressed={profile === "local"}
-                  className="w-full text-left flex items-start justify-between gap-4 bg-transparent border-0 p-0 cursor-pointer transition-transform duration-100 active:scale-[0.98]"
+                  className="w-full text-left flex items-start justify-between gap-4 bg-transparent border-0 p-0 cursor-pointer transition-transform duration-100 active:scale-[0.99]"
                 >
                   <div className="flex items-start gap-3">
                     <span
@@ -786,13 +798,13 @@ export function OnboardingWizard({
                       style={{
                         border:
                           profile === "local"
-                            ? "1.5px solid var(--ink-primary)"
+                            ? "1.5px solid var(--cta-bg)"
                             : "1.5px solid var(--border-emphasis)",
-                        background: profile === "local" ? "var(--ink-primary)" : "transparent",
+                        background: profile === "local" ? "var(--cta-bg)" : "transparent",
                       }}
                     >
                       {profile === "local" && (
-                        <Check size={10} strokeWidth={2.5} style={{ color: "var(--bg-canvas)" }} />
+                        <Check size={10} strokeWidth={2.25} style={{ color: "var(--cta-ink)" }} aria-hidden="true" />
                       )}
                     </span>
                     <div className="space-y-1">
@@ -817,13 +829,13 @@ export function OnboardingWizard({
                 </button>
 
                 {profile === "local" && (
-                  <div className="mt-3.5 pl-7 flex flex-wrap items-center gap-2">
+                  <div className="onda-well-sm p-3.5 mt-3.5 flex flex-wrap items-center gap-2.5">
                     <div className="onda-segmented">
                       <button
                         type="button"
                         onClick={() => setLocalCleanupMode("local")}
                         aria-pressed={localCleanupMode === "local"}
-                        data-active={localCleanupMode === "local"}
+                        data-active={localCleanupMode === "local" ? "true" : "false"}
                         className="onda-segmented-btn px-3 h-7"
                       >
                         Qwen3 KI-Cleanup
@@ -832,7 +844,7 @@ export function OnboardingWizard({
                         type="button"
                         onClick={() => setLocalCleanupMode("instant")}
                         aria-pressed={localCleanupMode === "instant"}
-                        data-active={localCleanupMode === "instant"}
+                        data-active={localCleanupMode === "instant" ? "true" : "false"}
                         className="onda-segmented-btn px-3 h-7"
                       >
                         Rust Instant (0 ms)
@@ -874,17 +886,14 @@ export function OnboardingWizard({
 
               {/* Profile 3: Ultra-Light */}
               <div
-                className={`onda-hairline-b py-4 px-3 -mx-3 rounded-[6px] transition-colors duration-150 ${
-                  profile === "ultralight"
-                    ? "bg-[var(--bg-surface)]"
-                    : "bg-transparent hover:bg-[var(--bg-surface)]"
-                }`}
+                className="onda-profile-row p-4"
+                data-selected={profile === "ultralight" ? "true" : "false"}
               >
                 <button
                   type="button"
                   onClick={() => setProfile("ultralight")}
                   aria-pressed={profile === "ultralight"}
-                  className="w-full text-left flex items-start justify-between gap-4 bg-transparent border-0 p-0 cursor-pointer transition-transform duration-100 active:scale-[0.98]"
+                  className="w-full text-left flex items-start justify-between gap-4 bg-transparent border-0 p-0 cursor-pointer transition-transform duration-100 active:scale-[0.99]"
                 >
                   <div className="flex items-start gap-3">
                     <span
@@ -892,14 +901,14 @@ export function OnboardingWizard({
                       style={{
                         border:
                           profile === "ultralight"
-                            ? "1.5px solid var(--ink-primary)"
+                            ? "1.5px solid var(--cta-bg)"
                             : "1.5px solid var(--border-emphasis)",
                         background:
-                          profile === "ultralight" ? "var(--ink-primary)" : "transparent",
+                          profile === "ultralight" ? "var(--cta-bg)" : "transparent",
                       }}
                     >
                       {profile === "ultralight" && (
-                        <Check size={10} strokeWidth={2.5} style={{ color: "var(--bg-canvas)" }} />
+                        <Check size={10} strokeWidth={2.25} style={{ color: "var(--cta-ink)" }} aria-hidden="true" />
                       )}
                     </span>
                     <div className="space-y-1">
@@ -924,7 +933,7 @@ export function OnboardingWizard({
                 </button>
 
                 {profile === "ultralight" && (
-                  <div className="mt-4 pl-7 space-y-3">
+                  <div className="onda-well-sm p-3.5 mt-3.5 space-y-3">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <input
                         type="password"
@@ -1022,7 +1031,7 @@ export function OnboardingWizard({
               </p>
             </div>
 
-            <div className="onda-hairline-t onda-hairline-b py-5 space-y-5">
+            <div className="onda-panel p-5 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="space-y-1">
                   <div className="text-[14px] font-medium">
@@ -1040,15 +1049,8 @@ export function OnboardingWizard({
                 </div>
 
                 {installDone ? (
-                  <span
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] text-[12px] font-medium"
-                    style={{
-                      background: "var(--signal-ok-soft)",
-                      color: "var(--signal-ok)",
-                      border: "1px solid color-mix(in srgb, var(--signal-ok) 30%, transparent)",
-                    }}
-                  >
-                    <Check size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <span className="onda-tag-ok onda-tag-sans px-2.5 py-1 text-[12px]">
+                    <Check size={13} strokeWidth={2} aria-hidden="true" />
                     <span>Bereit & Aktiv</span>
                   </span>
                 ) : (
@@ -1089,16 +1091,11 @@ export function OnboardingWizard({
                                 : `${dl.percent.toFixed(0)} % · ${dl.speedMbS.toFixed(1)} MB/s`}
                           </span>
                         </div>
-                        <div
-                          className="h-[3px] w-full rounded-[2px] overflow-hidden"
-                          style={{ background: "var(--bg-raised)" }}
-                        >
+                        <div className="onda-progress-track">
                           <div
-                            className="w-full h-full origin-left transition-transform duration-150"
-                            style={{
-                              transform: `scaleX(${pct / 100})`,
-                              background: dl.status === "done" ? "var(--signal-ok)" : "var(--accent)",
-                            }}
+                            className="onda-progress-fill"
+                            data-done={dl.status === "done" ? "true" : "false"}
+                            style={{ transform: `scaleX(${pct / 100})` }}
                           />
                         </div>
                       </div>
@@ -1110,12 +1107,7 @@ export function OnboardingWizard({
               {installError && (
                 <div
                   role="alert"
-                  className="p-3.5 rounded-[6px] text-[12.5px] flex items-start gap-2.5"
-                  style={{
-                    background: "var(--signal-live-soft)",
-                    color: "var(--ink-primary)",
-                    border: "1px solid color-mix(in srgb, var(--signal-live) 35%, transparent)",
-                  }}
+                  className="onda-callout onda-callout-live text-[12.5px] flex items-start gap-2.5"
                 >
                   <AlertTriangle
                     size={15}
@@ -1152,7 +1144,7 @@ export function OnboardingWizard({
                 Mikrofon & Hotkey.
               </h1>
               <p className="text-[14px] m-0 max-w-[60ch]" style={{ color: "var(--ink-secondary)" }}>
-                Prüfe dein Eingabegerät und wähle deinen globalen Diktier-Hotkey.
+                Prüfe dein Eingabegerät, bestätige die Diktiersprache und wähle deinen globalen Hotkey.
               </p>
             </div>
 
@@ -1193,7 +1185,7 @@ export function OnboardingWizard({
                     ))}
                   </select>
 
-                  <div className="onda-well h-10 flex items-center justify-center px-3">
+                  <div className="onda-meter-well h-10 px-3 w-full">
                     <LiveWaveform
                       bars={audioBars}
                       mode={micTesting ? "listening" : "idle"}
@@ -1206,7 +1198,7 @@ export function OnboardingWizard({
                 {micError && (
                   <div
                     role="alert"
-                    className="flex items-center gap-2 text-[12px]"
+                    className="onda-callout onda-callout-live py-2.5 px-3 flex items-center gap-2 text-[12px]"
                     style={{ color: "var(--signal-live)" }}
                   >
                     <AlertTriangle size={13} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
@@ -1255,6 +1247,48 @@ export function OnboardingWizard({
                 </div>
               </div>
 
+              {/* Dictation Language Row */}
+              <div className="onda-hairline-b py-5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-[14px] font-medium">
+                    <Languages
+                      size={15}
+                      strokeWidth={1.75}
+                      style={{ color: "var(--ink-secondary)" }}
+                      aria-hidden="true"
+                    />
+                    <span id="onboarding-language-label">Diktiersprache</span>
+                  </div>
+
+                  <div
+                    className="onda-segmented flex-wrap"
+                    role="group"
+                    aria-labelledby="onboarding-language-label"
+                  >
+                    {LANGUAGE_OPTIONS.map((opt) => {
+                      const active = activeLanguage === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            void updateLanguage(opt.value);
+                          }}
+                          aria-pressed={active}
+                          data-active={active ? "true" : "false"}
+                          className="onda-segmented-btn px-2.5 h-7"
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <p className="text-[12px] m-0" style={{ color: "var(--ink-tertiary)" }}>
+                  {activeLanguageOption.hint}
+                </p>
+              </div>
+
               {/* Hotkey Row */}
               <div className="onda-hairline-b py-5 space-y-4">
                 <div className="space-y-2">
@@ -1273,7 +1307,7 @@ export function OnboardingWizard({
                             type="button"
                             onClick={() => updateHotkey(config.hotkey, mode)}
                             aria-pressed={active}
-                            data-active={active}
+                            data-active={active ? "true" : "false"}
                             className="onda-segmented-btn px-3 h-7"
                           >
                             {mode === "smart"
@@ -1312,16 +1346,12 @@ export function OnboardingWizard({
 
             {hardware.os === "macos" && (
               <div
-                className="p-4 rounded-[6px] border flex flex-wrap sm:flex-nowrap items-center justify-between gap-4"
-                style={{
-                  background: accessibilityGranted ? "var(--signal-ok-soft)" : "var(--bg-surface)",
-                  borderColor: accessibilityGranted
-                    ? "color-mix(in srgb, var(--signal-ok) 32%, transparent)"
-                    : "var(--border-subtle)",
-                }}
+                className={`${
+                  accessibilityGranted ? "onda-callout onda-callout-ok" : "onda-panel"
+                } p-4 flex flex-wrap sm:flex-nowrap items-center justify-between gap-4`}
               >
                 <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Lock
                       size={14}
                       strokeWidth={1.75}
@@ -1334,20 +1364,7 @@ export function OnboardingWizard({
                       macOS Bedienhilfen (Automatisches Einfügen)
                     </span>
                     <span
-                      className="onda-tag rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-mono-num font-medium"
-                      style={
-                        accessibilityGranted
-                          ? {
-                              background: "var(--signal-ok-soft)",
-                              borderColor: "color-mix(in srgb, var(--signal-ok) 32%, transparent)",
-                              color: "var(--signal-ok)",
-                            }
-                          : {
-                              background: "var(--accent-soft)",
-                              borderColor: "color-mix(in srgb, var(--accent) 32%, transparent)",
-                              color: "var(--accent)",
-                            }
-                      }
+                      className={accessibilityGranted ? "onda-tag-ok" : "onda-tag-accent"}
                     >
                       {accessibilityGranted ? "Erteilt" : "Erforderlich"}
                     </span>
@@ -1367,7 +1384,7 @@ export function OnboardingWizard({
                         .then((ok) => setAccessibilityGranted(ok))
                         .catch(() => {});
                     }}
-                    className="onda-btn-primary h-8 px-3.5 rounded-[6px] text-[12.5px] shrink-0"
+                    className="onda-btn onda-btn-primary onda-btn-sm shrink-0"
                   >
                     Bedienhilfen öffnen
                   </button>
@@ -1408,7 +1425,7 @@ export function OnboardingWizard({
               </p>
             </div>
 
-            {/* Flat Recessed Obsidian Well — NO nested cards */}
+            {/* Flat Recessed Acoustic Well — NO nested cards */}
             <div className="onda-well p-5 space-y-4">
               <textarea
                 value={sandboxText}
@@ -1430,7 +1447,8 @@ export function OnboardingWizard({
                     onBlur={stopSandboxRecording}
                     onKeyDown={handleSandboxKeyDown}
                     onKeyUp={handleSandboxKeyUp}
-                    className={`onda-btn ${isHoldingRecord ? "onda-btn-primary" : "onda-btn-secondary"}`}
+                    data-recording={isHoldingRecord ? "true" : "false"}
+                    className="onda-btn onda-btn-record"
                   >
                     <Mic size={14} strokeWidth={1.75} aria-hidden="true" />
                     <span>
@@ -1455,16 +1473,15 @@ export function OnboardingWizard({
 
                   {/* Inline Live HUD Preview */}
                   <div
-                    className="h-[34px] px-3 rounded-[6px] inline-flex items-center gap-2.5"
+                    className="onda-meter-well h-[34px] px-3 gap-2.5"
                     style={{
-                      background: "var(--bg-surface)",
-                      border: isHoldingRecord
-                        ? "1px solid color-mix(in srgb, var(--signal-live) 34%, transparent)"
+                      borderColor: isHoldingRecord
+                        ? "var(--signal-live-ring)"
                         : isProcessingSandbox
-                          ? "1px solid color-mix(in srgb, var(--accent) 34%, transparent)"
+                          ? "var(--accent-ring)"
                           : sandboxEntry
-                            ? "1px solid color-mix(in srgb, var(--signal-ok) 30%, transparent)"
-                            : "1px solid var(--border-hairline)",
+                            ? "var(--signal-ok-ring)"
+                            : "var(--border-hairline)",
                     }}
                     role="status"
                     aria-live="polite"
@@ -1473,11 +1490,7 @@ export function OnboardingWizard({
                     {isHoldingRecord ? (
                       <>
                         <span
-                          className="w-1.5 h-1.5 rounded-[2px] shrink-0 live-dot-pulse"
-                          style={{
-                            background: "var(--signal-live)",
-                            boxShadow: "0 0 0 2px var(--signal-live-soft)",
-                          }}
+                          className="onda-led onda-led-live live-dot-pulse"
                           aria-hidden="true"
                         />
                         <LiveWaveform
@@ -1491,8 +1504,7 @@ export function OnboardingWizard({
                     ) : isProcessingSandbox ? (
                       <>
                         <span
-                          className="w-1.5 h-1.5 rounded-[2px] shrink-0 live-dot-pulse"
-                          style={{ background: "var(--accent)" }}
+                          className="onda-led onda-led-accent live-dot-pulse"
                           aria-hidden="true"
                         />
                         <LiveWaveform
@@ -1524,8 +1536,7 @@ export function OnboardingWizard({
                     ) : (
                       <>
                         <span
-                          className="w-1.5 h-1.5 rounded-[2px] shrink-0"
-                          style={{ background: "var(--ink-tertiary)" }}
+                          className="onda-led onda-led-idle"
                           aria-hidden="true"
                         />
                         <span className="text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>
@@ -1556,7 +1567,7 @@ export function OnboardingWizard({
               {sandboxEntry &&
                 sandboxEntry.usedAiCleanup &&
                 sandboxEntry.rawText !== sandboxEntry.cleanedText && (
-                  <div className="pt-3.5 onda-hairline-t space-y-1 text-[12.5px]">
+                  <div className="onda-diff-well space-y-1 text-[12.5px]">
                     <div style={{ color: "var(--ink-tertiary)" }}>Rohtranskript</div>
                     <div className="selectable leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
                       {sandboxEntry.rawText}

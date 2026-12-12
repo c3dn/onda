@@ -7,7 +7,7 @@ use crate::models::{delete_model, download_model, list_models};
 use crate::paste::{capture_selected_text, copy_text_to_clipboard, paste_into_active_app};
 use crate::pipeline::{
     apply_snippets, build_entry, cleanup_transcript, join_streaming_segments,
-    run_command_transform, shared_http_client, transcribe_wav, transcribe_wav_with_context,
+    run_command_transform, shared_http_client, transcribe_wav_with_context,
 };
 use crate::sound::{play_cue, SoundCue};
 use crate::store::AppStore;
@@ -22,6 +22,57 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
 use tauri_plugin_autostart::ManagerExt;
+
+const RECENT_CONTEXT_WINDOW_SECS: i64 = 120;
+
+fn recent_same_app_context(
+    history: &[DictationEntry],
+    active_app: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+    max_entries: usize,
+) -> Option<String> {
+    let target_app = active_app
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut matched: Vec<&str> = Vec::new();
+    for entry in history {
+        if entry.is_sandbox || entry.is_command_mode {
+            continue;
+        }
+        let text = entry.applied_text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&entry.created_at) else {
+            continue;
+        };
+        let age_secs = now
+            .signed_duration_since(ts.with_timezone(&chrono::Utc))
+            .num_seconds();
+        if !(0..=RECENT_CONTEXT_WINDOW_SECS).contains(&age_secs) {
+            continue;
+        }
+        let entry_app = entry
+            .active_app
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        if entry_app != target_app {
+            continue;
+        }
+        matched.push(text);
+        if matched.len() >= max_entries {
+            break;
+        }
+    }
+
+    if matched.is_empty() {
+        return None;
+    }
+    matched.reverse();
+    Some(matched.join(" "))
+}
 
 pub struct StreamingResult {
     pub committed_offset: usize,
@@ -122,7 +173,8 @@ pub async fn begin_session_flow_with_cue(
     }
 
     state.active_command_mode.store(is_command, Ordering::SeqCst);
-    *state.active_app_at_start.lock().unwrap() = detect_active_app();
+    let detected_app = detect_active_app();
+    *state.active_app_at_start.lock().unwrap() = detected_app.clone();
 
     // Abort any stale streaming worker if one lingered
     if let Some(stale) = state.streaming.lock().unwrap().take() {
@@ -162,6 +214,14 @@ pub async fn begin_session_flow_with_cue(
             let audio = state.audio.clone();
             let cfg_clone = cfg.clone();
             let dictionary = state.store.get_dictionary();
+            let (stream_tone, _) = resolve_app_tone(detected_app.as_deref(), &cfg);
+            let history = state.store.get_history();
+            let initial_recent_ctx = recent_same_app_context(
+                &history,
+                detected_app.as_deref(),
+                chrono::Utc::now(),
+                1,
+            );
 
             let handle = tauri::async_runtime::spawn(async move {
                 let mut committed_offset: usize = 0;
@@ -184,7 +244,11 @@ pub async fn begin_session_flow_with_cue(
                             continue;
                         }
 
-                        let prior_ctx = join_streaming_segments(&segments);
+                        let prior_ctx = if segments.is_empty() {
+                            initial_recent_ctx.clone().unwrap_or_default()
+                        } else {
+                            join_streaming_segments(&segments)
+                        };
                         let ctx_opt = if prior_ctx.is_empty() {
                             None
                         } else {
@@ -195,7 +259,9 @@ pub async fn begin_session_flow_with_cue(
                             wav_bytes,
                             &cfg_clone,
                             &dictionary,
+                            stream_tone,
                             ctx_opt,
+                            true,
                         )
                         .await
                         {
@@ -298,6 +364,10 @@ pub async fn finish_dictation_flow(
         .take()
         .or_else(detect_active_app);
     let (applied_tone, custom_instruction) = resolve_app_tone(active_app.as_deref(), &cfg);
+    let history = state.store.get_history();
+    let now = chrono::Utc::now();
+    let recent_stt_ctx = recent_same_app_context(&history, active_app.as_deref(), now, 1);
+    let recent_llm_ctx = recent_same_app_context(&history, active_app.as_deref(), now, 2);
 
     emit_pill(&app, &state, PillStatus::Transcribing, "Transkribiert…");
 
@@ -334,12 +404,21 @@ pub async fn finish_dictation_flow(
         match recorded.wav_since(stream_res.committed_offset, 150, cfg.whisper_mode) {
             Ok(Some((tail_wav, _tail_ms))) => {
                 let prior = join_streaming_segments(&segments);
-                let ctx_opt = if prior.is_empty() {
-                    None
-                } else {
+                let ctx_opt = if !prior.is_empty() {
                     Some(prior.as_str())
+                } else {
+                    recent_stt_ctx.as_deref()
                 };
-                match transcribe_wav_with_context(tail_wav, &cfg, &dictionary, ctx_opt).await {
+                match transcribe_wav_with_context(
+                    tail_wav,
+                    &cfg,
+                    &dictionary,
+                    applied_tone,
+                    ctx_opt,
+                    false,
+                )
+                .await
+                {
                     Ok((tail_text, ms)) => {
                         if !tail_text.trim().is_empty() {
                             segments.push(tail_text);
@@ -361,7 +440,16 @@ pub async fn finish_dictation_flow(
             }
             Err(_) => {
                 // Safe fallback: transcribe complete WAV
-                match transcribe_wav(recorded.wav_bytes.clone(), &cfg, &dictionary).await {
+                match transcribe_wav_with_context(
+                    recorded.wav_bytes.clone(),
+                    &cfg,
+                    &dictionary,
+                    applied_tone,
+                    recent_stt_ctx.as_deref(),
+                    false,
+                )
+                .await
+                {
                     Ok(res) => res,
                     Err(e) => {
                         state.active_command_mode.store(false, Ordering::SeqCst);
@@ -374,7 +462,16 @@ pub async fn finish_dictation_flow(
             }
         }
     } else {
-        match transcribe_wav(recorded.wav_bytes.clone(), &cfg, &dictionary).await {
+        match transcribe_wav_with_context(
+            recorded.wav_bytes.clone(),
+            &cfg,
+            &dictionary,
+            applied_tone,
+            recent_stt_ctx.as_deref(),
+            false,
+        )
+        .await
+        {
             Ok(res) => res,
             Err(e) => {
                 state.active_command_mode.store(false, Ordering::SeqCst);
@@ -482,6 +579,8 @@ pub async fn finish_dictation_flow(
         llama_running,
         applied_tone,
         custom_instruction.as_deref(),
+        active_app.as_deref(),
+        recent_llm_ctx.as_deref(),
     )
     .await;
     let final_text = cleanup.text.clone();
@@ -946,4 +1045,87 @@ pub async fn install_online_update(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::DictationLanguage;
+
+    fn make_entry(
+        created_at: chrono::DateTime<chrono::Utc>,
+        app: Option<&str>,
+        text: &str,
+        is_sandbox: bool,
+    ) -> DictationEntry {
+        DictationEntry {
+            id: "1".into(),
+            created_at: created_at.to_rfc3339(),
+            raw_text: text.into(),
+            cleaned_text: text.into(),
+            applied_text: text.into(),
+            cleanup_level: CleanupLevel::Light,
+            language: DictationLanguage::DeEn,
+            duration_ms: 1500,
+            stt_ms: 100,
+            llm_ms: 0,
+            total_ms: 100,
+            stt_model: "whisper-large-v3-turbo-q5_0".into(),
+            llm_model: None,
+            used_ai_cleanup: false,
+            reverted_to_raw: false,
+            is_sandbox,
+            stt_provider_label: "Whisper CUDA".into(),
+            cleanup_provider_label: "Rust Instant".into(),
+            active_app: app.map(|s| s.to_string()),
+            applied_tone: AppTone::Technical,
+            is_command_mode: false,
+            wpm: 120,
+        }
+    }
+
+    #[test]
+    fn recent_same_app_context_filters_by_app_and_120s_window() {
+        let now = chrono::Utc::now();
+        let history = vec![
+            // Newest first (as stored in AppStore)
+            make_entry(
+                now - chrono::Duration::seconds(20),
+                Some("Slack"),
+                "Ignore other app.",
+                false,
+            ),
+            make_entry(
+                now - chrono::Duration::seconds(30),
+                Some("Cursor"),
+                "Zweiter Satz im Swarm.",
+                false,
+            ),
+            make_entry(
+                now - chrono::Duration::seconds(90),
+                Some("cursor"),
+                "Erster Satz im Backend.",
+                false,
+            ),
+            make_entry(
+                now - chrono::Duration::seconds(180),
+                Some("cursor"),
+                "Zu alt für Kontext.",
+                false,
+            ),
+        ];
+
+        assert_eq!(
+            recent_same_app_context(&history, Some("cursor"), now, 1).as_deref(),
+            Some("Zweiter Satz im Swarm.")
+        );
+        assert_eq!(
+            recent_same_app_context(&history, Some("cursor"), now, 2).as_deref(),
+            Some("Erster Satz im Backend. Zweiter Satz im Swarm.")
+        );
+        assert_eq!(
+            recent_same_app_context(&history, Some("figma"), now, 2),
+            None
+        );
+    }
 }

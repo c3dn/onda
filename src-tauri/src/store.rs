@@ -200,7 +200,7 @@ fn write_json<T: serde::Serialize>(path: &Path, val: &T) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::AppTone;
+    use crate::types::{AppTone, DictationLanguage};
 
     #[test]
     fn app_store_loads_legacy_config_and_history_with_v020_defaults() {
@@ -257,6 +257,8 @@ mod tests {
         assert_eq!(cfg.app_style_rules[0].tone, AppTone::Technical);
         assert_eq!(cfg.app_style_rules[1].tone, AppTone::Casual);
         assert_eq!(cfg.app_style_rules[2].tone, AppTone::Professional);
+        assert_eq!(cfg.language, DictationLanguage::Auto);
+        assert_eq!(cfg.groq_stt_model, "whisper-large-v3-turbo");
 
         let hist = store.get_history();
         assert_eq!(hist.len(), 1);
@@ -266,5 +268,47 @@ mod tests {
         assert_eq!(hist[0].wpm, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_store_loads_de_en_and_defaults_missing_groq_stt_model() {
+        let dir = std::env::temp_dir().join(format!("onda-store-deen-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let de_en_config = r#"{
+            "onboardingCompleted": true,
+            "hotkey": "Alt+Space",
+            "hotkeyMode": "smart",
+            "language": "de-en",
+            "cleanupLevel": "light",
+            "selectedSttModel": "whisper-large-v3-q5_0",
+            "selectedLlmModel": "qwen3-4b-q4_k_m",
+            "enableAiCleanup": true,
+            "gpuBackend": "cuda",
+            "microphoneName": null,
+            "autoPaste": true,
+            "restoreClipboard": true,
+            "showPill": true,
+            "launchAtLogin": false,
+            "theme": "dark"
+        }"#;
+        std::fs::write(dir.join("config.json"), de_en_config).unwrap();
+
+        let store = AppStore::load(dir.clone());
+        let cfg = store.get_config();
+        assert_eq!(cfg.language, DictationLanguage::DeEn);
+        assert_eq!(cfg.selected_stt_model, "whisper-large-v3-q5_0");
+        assert_eq!(cfg.groq_stt_model, "whisper-large-v3-turbo");
+
+        // Fresh install defaults to Denglisch (de-en) and whisper-large-v3-turbo
+        let fresh_dir =
+            std::env::temp_dir().join(format!("onda-store-fresh-test-{}", Uuid::new_v4()));
+        let fresh_store = AppStore::load(fresh_dir.clone());
+        let fresh_cfg = fresh_store.get_config();
+        assert_eq!(fresh_cfg.language, DictationLanguage::DeEn);
+        assert_eq!(fresh_cfg.groq_stt_model, "whisper-large-v3-turbo");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&fresh_dir);
     }
 }

@@ -41,6 +41,17 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
         download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin",
     },
     CatalogEntry {
+        id: "whisper-large-v3-q5_0",
+        name: "Whisper Large v3 Full (Q5 · Denglisch Pro)",
+        kind: ModelKind::Stt,
+        tagline: "32-Layer · Max. Denglisch",
+        description: "Volles 32-Layer Whisper Large v3 (statt 4-Layer Turbo) für maximale Präzision bei Deutsch/Englisch-Mischsätzen und Fachbegriffen.",
+        size_mb: 1031,
+        min_vram_gb: 3.5,
+        filename: "ggml-large-v3-q5_0.bin",
+        download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
+    },
+    CatalogEntry {
         id: "whisper-small-q5_1",
         name: "Whisper Small (Q5 Ultra-Light)",
         kind: ModelKind::Stt,

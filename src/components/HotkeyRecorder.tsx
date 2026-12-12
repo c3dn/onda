@@ -785,25 +785,34 @@ export function HotkeyRecorder({
         {announcement}
       </span>
 
-      {/* Row 1: Display Well + Action Trigger */}
+      {/* Row 1: Recessed Display Cavity + Action Trigger */}
       <div className="flex flex-wrap items-center gap-2">
         <div
           role="status"
           aria-live="polite"
           title={value || undefined}
           onClick={!isRecording && !disabled ? startRecording : undefined}
-          className={`h-8 px-2.5 inline-flex items-center gap-1.5 rounded-[6px] border min-w-[168px] transition-[background-color,border-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-            isRecording
-              ? "bg-[var(--accent-soft)] border-[var(--accent)]"
-              : disabled
-                ? "bg-[var(--bg-well)] border-[var(--border-hairline)] opacity-50"
-                : "bg-[var(--bg-well)] border-[var(--border-subtle)] hover:border-[var(--border-emphasis)] cursor-pointer"
+          className={`onda-well-sm h-8 px-2.5 inline-flex items-center gap-1.5 min-w-[172px] transition-[background-color,border-color] duration-150 ${
+            disabled
+              ? "opacity-50 cursor-not-allowed"
+              : !isRecording
+                ? "cursor-pointer"
+                : ""
           }`}
+          style={{
+            borderRadius: "var(--radius-md)",
+            borderColor: isRecording
+              ? "var(--accent)"
+              : disabled
+                ? "var(--border-hairline)"
+                : "var(--border-subtle)",
+            background: isRecording ? "var(--accent-soft)" : undefined,
+          }}
         >
           {isRecording ? (
             <>
               <span
-                className="w-1.5 h-1.5 rounded-[2px] bg-[var(--signal-live)] live-dot-pulse shrink-0"
+                className="onda-led onda-led-accent live-dot-pulse"
                 aria-hidden="true"
               />
               {liveTokens.length > 0 ? (
@@ -818,7 +827,7 @@ export function HotkeyRecorder({
                           +
                         </span>
                       )}
-                      <kbd className="onda-kbd px-1.5 py-[1px]">{token}</kbd>
+                      <kbd className="onda-kbd-accent">{token}</kbd>
                     </span>
                   ))}
                   <span
@@ -846,7 +855,7 @@ export function HotkeyRecorder({
                       +
                     </span>
                   )}
-                  <kbd className="onda-kbd px-1.5 py-[1px]">{part}</kbd>
+                  <kbd className="onda-kbd">{part}</kbd>
                 </span>
               ))}
             </span>
@@ -907,17 +916,14 @@ export function HotkeyRecorder({
                 type="button"
                 disabled={disabled || isConflict}
                 aria-pressed={active}
+                data-active={active ? "true" : "false"}
                 title={
                   isConflict
                     ? `Bereits durch ${conflictLabel || "anderen Hotkey"} belegt`
                     : preset.hint || preset.value
                 }
                 onClick={() => handlePresetClick(preset.value)}
-                className={`h-[26px] px-2 rounded-[4px] border font-mono-num text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer active:scale-[0.98] transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] disabled:opacity-40 disabled:cursor-not-allowed ${
-                  active
-                    ? "bg-[var(--accent-soft)] border-[var(--accent-ring)] text-[var(--accent)]"
-                    : "bg-[var(--bg-well)] border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:bg-[var(--bg-raised)] hover:border-[var(--border-subtle)] hover:text-[var(--ink-primary)]"
-                }`}
+                className="onda-preset-chip"
               >
                 {displayLabel}
               </button>
@@ -928,17 +934,17 @@ export function HotkeyRecorder({
 
       {/* Non-Windows platform hint while recording */}
       {isRecording && nonWindows && (
-        <p className="m-0 text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>
+        <p className="m-0 text-[11.5px] text-[var(--ink-tertiary)]">
           Auf macOS/Linux sind Kombinationen mit Modifier erforderlich (z. B. Alt + Space).
         </p>
       )}
 
       {/* Inline conflict / validation alert */}
       {error && (
-        <p
+        <div
           role="alert"
-          className="m-0 inline-flex items-center gap-1.5 text-[12px] leading-[1.4]"
-          style={{ color: "var(--signal-live)" }}
+          className="onda-callout onda-callout-live inline-flex items-center gap-2 text-[12px] leading-[1.4] text-[var(--signal-live)]"
+          style={{ padding: "7px 10px", borderRadius: "var(--radius-md)" }}
         >
           <AlertTriangle
             size={13}
@@ -947,7 +953,7 @@ export function HotkeyRecorder({
             aria-hidden="true"
           />
           <span>{error}</span>
-        </p>
+        </div>
       )}
     </div>
   );

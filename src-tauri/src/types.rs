@@ -45,6 +45,8 @@ pub enum HotkeyMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DictationLanguage {
+    #[serde(rename = "de-en")]
+    DeEn,
     Auto,
     De,
     En,
@@ -123,6 +125,10 @@ fn default_openrouter_model() -> String {
     "google/gemini-2.5-flash-lite".to_string()
 }
 
+pub fn default_groq_stt_model() -> String {
+    "whisper-large-v3-turbo".to_string()
+}
+
 fn default_idle_unload_minutes() -> u32 {
     5
 }
@@ -159,6 +165,8 @@ pub struct OndaConfig {
     pub openrouter_model: String,
     #[serde(default)]
     pub groq_api_key: String,
+    #[serde(default = "default_groq_stt_model")]
+    pub groq_stt_model: String,
     #[serde(default = "default_idle_unload_minutes")]
     pub idle_unload_minutes: u32,
     #[serde(default = "default_true")]
@@ -187,7 +195,7 @@ impl Default for OndaConfig {
                 "Alt+Space".to_string()
             },
             hotkey_mode: HotkeyMode::Smart,
-            language: DictationLanguage::Auto,
+            language: DictationLanguage::DeEn,
             cleanup_level: CleanupLevel::Light,
             selected_stt_model: "whisper-large-v3-turbo-q5_0".to_string(),
             selected_llm_model: "qwen3-4b-q4_k_m".to_string(),
@@ -208,6 +216,7 @@ impl Default for OndaConfig {
             openrouter_api_key: String::new(),
             openrouter_model: default_openrouter_model(),
             groq_api_key: String::new(),
+            groq_stt_model: default_groq_stt_model(),
             idle_unload_minutes: default_idle_unload_minutes(),
             streaming_enabled: true,
             sound_feedback: true,
