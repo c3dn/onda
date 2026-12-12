@@ -30,6 +30,7 @@ import type {
 } from "../types/onda";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import { LiveWaveform, OndaMark } from "./OndaMark";
+import { WindowTitlebar } from "./WindowTitlebar";
 
 interface OnboardingWizardProps {
   hardware: HardwareInfo;
@@ -515,26 +516,35 @@ export function OnboardingWizard({
 
   return (
     <div
-      className="min-h-screen w-full flex flex-col justify-between px-8 py-7"
-      style={{ background: "var(--bg-canvas)" }}
+      className="h-screen w-screen flex flex-col overflow-hidden"
+      style={{
+        background:
+          "radial-gradient(64% 42% at 50% 0%, rgba(232, 164, 88, 0.055) 0%, transparent 72%), var(--bg-canvas)",
+        border: "1px solid var(--border-hairline)",
+      }}
     >
-      {/* Top Bar */}
-      <header className="max-w-[700px] w-full mx-auto flex items-center justify-between gap-4">
-        <div className="flex items-center gap-2.5">
-          <OndaMark size={26} />
-          <span className="text-[15px] font-semibold tracking-[0.005em]">Onda</span>
-        </div>
-
-        {/* Architectural 4-step progress strip */}
-        <div className="flex items-center gap-3">
-          <span
-            className="font-mono-num text-[11.5px]"
-            style={{ color: "var(--ink-tertiary)" }}
-          >
-            Schritt {step + 1}/4 · {stepLabels[step]}
-          </span>
+      {/* Seamlessly Integrated Frameless Setup Titlebar */}
+      <WindowTitlebar
+        bordered
+        left={
+          <div data-tauri-drag-region className="flex items-center gap-2.5">
+            <OndaMark size={20} />
+            <span data-tauri-drag-region className="text-[13.5px] font-semibold tracking-[0.005em]">
+              Onda
+            </span>
+            <span
+              data-tauri-drag-region
+              className="text-[11px] font-mono-num"
+              style={{ color: "var(--ink-tertiary)" }}
+            >
+              · Setup
+            </span>
+          </div>
+        }
+        center={
           <div
-            className="flex items-center gap-1.5"
+            data-tauri-drag-region
+            className="flex items-center gap-3"
             role="progressbar"
             aria-label="Einrichtungsfortschritt"
             aria-valuenow={step + 1}
@@ -542,63 +552,78 @@ export function OnboardingWizard({
             aria-valuemax={4}
             aria-valuetext={stepLabels[step]}
           >
-            {stepLabels.map((label, idx) => {
-              const active = idx === step;
-              const done = idx < step;
-              return (
-                <span
-                  key={label}
-                  title={label}
-                  className={`h-[2px] rounded-[2px] transition-[transform,background-color] duration-200 ${
-                    active ? "w-7" : "w-4"
-                  }`}
-                  style={{
-                    background: active
-                      ? "var(--ink-primary)"
-                      : done
-                        ? "var(--signal-ok)"
-                        : "var(--border-subtle)",
-                  }}
-                />
-              );
-            })}
+            <div className="flex items-center gap-1.5">
+              {stepLabels.map((label, idx) => {
+                const active = idx === step;
+                const done = idx < step;
+                return (
+                  <span
+                    key={label}
+                    title={label}
+                    className={`h-[2px] rounded-[2px] transition-[width,background-color] duration-200 ${
+                      active ? "w-7" : "w-4"
+                    }`}
+                    style={{
+                      background: active
+                        ? "var(--accent)"
+                        : done
+                          ? "var(--signal-ok)"
+                          : "var(--border-subtle)",
+                    }}
+                  />
+                );
+              })}
+            </div>
+            <span
+              data-tauri-drag-region
+              className="font-mono-num text-[11px]"
+              style={{ color: "var(--ink-tertiary)" }}
+            >
+              {step + 1}/4 · {stepLabels[step]}
+            </span>
           </div>
-        </div>
-      </header>
+        }
+      />
 
-      {/* Main Stage */}
-      <main className="max-w-[700px] w-full mx-auto my-8 flex-1 flex flex-col justify-center">
+      {/* Scrollable Setup Stage */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-8 py-8 flex flex-col">
+      <main className="max-w-[740px] w-full mx-auto my-auto flex flex-col justify-center">
         {/* STEP 0: Speed-Profil & Hardware */}
         {step === 0 && (
           <div className="space-y-7">
-            <div className="space-y-3">
-              <h1 className="font-editorial text-[42px] leading-[1.05] tracking-[-0.024em] m-0">
-                Sprich frei. Sofort getippt.
-              </h1>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <div className="space-y-3.5">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <span
-                  className="flex items-center gap-2 text-[12px] font-mono-num"
-                  style={{ color: "var(--ink-secondary)" }}
+                  className="inline-flex items-center gap-2 px-2.5 py-1 rounded-[4px] text-[11.5px] font-mono-num"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-hairline)",
+                    color: "var(--ink-secondary)",
+                  }}
                 >
+                  <span
+                    className="w-1.5 h-1.5 rounded-[2px]"
+                    style={{ background: "var(--signal-ok)" }}
+                    aria-hidden="true"
+                  />
                   <Cpu
-                    size={13}
+                    size={12}
                     strokeWidth={1.75}
                     style={{ color: "var(--ink-tertiary)" }}
                     aria-hidden="true"
                   />
                   <span>{gpuTelemetry}</span>
                 </span>
-                <span
-                  className="text-[12px]"
-                  style={{ color: "var(--border-emphasis)" }}
-                  aria-hidden="true"
-                >
-                  ·
-                </span>
-                <span className="text-[13.5px]" style={{ color: "var(--ink-secondary)" }}>
-                  Wähle das Tempo- und Datenschutz-Profil für deine Hardware.
+                <span className="text-[12px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
+                  Onda line — immer on, komplett allein.
                 </span>
               </div>
+              <h1 className="font-editorial text-[46px] leading-[1.03] tracking-[-0.024em] m-0">
+                Sprich frei. Sofort getippt.
+              </h1>
+              <p className="text-[14px] m-0 max-w-[60ch]" style={{ color: "var(--ink-secondary)" }}>
+                Wähle dein Tempo- und Datenschutz-Profil. Du kannst jederzeit in den Einstellungen wechseln.
+              </p>
             </div>
 
             {/* 3 Flat Hairline-Separated Profiles */}
@@ -1460,9 +1485,14 @@ export function OnboardingWizard({
           </div>
         )}
       </main>
+      </div>
 
-      {/* Footer Navigation */}
-      <footer className="max-w-[700px] w-full mx-auto flex items-center justify-between pt-4 onda-hairline-t">
+      {/* Pinned Architectural Footer Navigation */}
+      <footer
+        className="w-full shrink-0 px-8 py-4 onda-hairline-t"
+        style={{ background: "var(--bg-canvas)" }}
+      >
+        <div className="max-w-[740px] w-full mx-auto flex items-center justify-between">
         <div>
           {step > 0 ? (
             <button
@@ -1501,6 +1531,7 @@ export function OnboardingWizard({
               <Check size={14} strokeWidth={1.75} />
             </button>
           )}
+        </div>
         </div>
       </footer>
     </div>

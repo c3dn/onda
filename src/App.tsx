@@ -4,6 +4,7 @@ import { HubApp } from "./components/HubApp";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { OndaMark } from "./components/OndaMark";
 import { UpdatePopup } from "./components/UpdatePopup";
+import { WindowTitlebar } from "./components/WindowTitlebar";
 import { ondaApi } from "./lib/tauri";
 import type {
   DictationEntry,
@@ -175,13 +176,28 @@ export function App() {
   if (loading || !hardware || !config || !engineStatus) {
     return (
       <div
-        className="h-screen w-screen flex flex-col items-center justify-center gap-3"
-        style={{ background: "var(--bg-canvas)" }}
+        className="h-screen w-screen flex flex-col overflow-hidden"
+        style={{
+          background: "var(--bg-canvas)",
+          border: "1px solid var(--border-hairline)",
+        }}
       >
-        <OndaMark size={38} />
-        <span className="text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
-          Onda wird gestartet…
-        </span>
+        <WindowTitlebar
+          left={
+            <div data-tauri-drag-region className="flex items-center gap-2">
+              <OndaMark size={18} />
+              <span data-tauri-drag-region className="text-[13px] font-semibold">
+                Onda
+              </span>
+            </div>
+          }
+        />
+        <div className="flex-1 flex flex-col items-center justify-center gap-3">
+          <OndaMark size={38} />
+          <span className="text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
+            Onda wird gestartet…
+          </span>
+        </div>
       </div>
     );
   }

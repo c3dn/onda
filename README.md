@@ -5,6 +5,7 @@
 <h1 align="center">Onda</h1>
 
 <p align="center">
+  <strong>Onda line</strong> — immer <em>on</em>, komplett <em>allein</em>.<br />
   Fast, local-first voice dictation for Windows and macOS.<br />
   Hold a key, speak naturally, let go. Clean text lands right where your cursor is.
 </p>
@@ -45,8 +46,10 @@ So I built Onda in Rust and Tauri. The installer is ~2 MB, audio capture and sho
 
 ## How it works
 
-- **Hold to talk, double-tap for hands-free.** Hold your shortcut (default `Alt + Space`) to dictate a quick message and release to paste. Double-tap it quickly to lock hands-free mode for longer notes, then tap once to finish.
-- **Subtle sound cues.** Soft, synthesized acoustic tones let you hear start, hands-free lock, and paste without looking down at the screen (can be muted in settings).
+- **Hold to talk, double-tap for hands-free — on any key you want.** Record any shortcut you like (Right Ctrl, Ctrl + Win, Ctrl + Space, even Mouse 4/5 side buttons). Hold to dictate a quick message and release to paste, or double-tap to lock hands-free mode for longer notes.
+- **Command Mode.** Highlight text in any app, hold your Command hotkey, and say *"make this shorter"*, *"translate to English"*, or *"turn into bullet points"*. Onda rewrites your selection in place.
+- **App-aware tone & Whisper Mode.** Adapts style automatically to where you're typing (VS Code/Cursor → technical, Slack/Discord → casual, Outlook/Mail → professional), and boosts quiet late-night speech with soft auto-gain when Whisper Mode is on.
+- **Subtle sound cues & seamless frameless window.** Soft synthesized acoustic tones confirm start, hands-free lock, and paste without stealing focus, wrapped in an integrated obsidian window chrome with built-in automatic update checks.
 - **Chunked streaming.** On longer dictations, Onda splits audio at natural pauses and transcribes in the background while you're still talking, so there is barely any wait once you let go.
 - **Zero-focus floating pill.** A tiny always-on-top capsule at the bottom of your screen shows a live waveform while listening without stealing focus from your editor or game, then restores your previous clipboard after pasting.
 - **Undo AI edit, dictionary & snippets.** Every dictation keeps both the raw transcript and the cleaned version so you can revert with one click. Custom terms (names, tools, jargon) are passed directly into Whisper and the cleanup prompt, and spoken triggers expand into full text snippets.

@@ -50,6 +50,7 @@ import type {
 } from "../types/onda";
 import { HotkeyRecorder, formatHotkeyLabel, type HotkeyPreset } from "./HotkeyRecorder";
 import { OndaMark } from "./OndaMark";
+import { WindowTitlebar } from "./WindowTitlebar";
 
 type NavTab = "activity" | "dictionary" | "snippets" | "styles" | "models" | "settings";
 
@@ -842,21 +843,26 @@ export function HubApp({
   };
 
   return (
-    <div className="h-screen w-screen flex overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      {/* Featherweight 214px Left Rail — flat on canvas, hairline right seam */}
-      <aside
-        className="w-[214px] shrink-0 h-full flex flex-col justify-between px-3.5 py-5"
-        style={{
-          background: "var(--bg-canvas)",
-          borderRight: "1px solid var(--border-hairline)",
-        }}
-      >
-        <div className="space-y-7">
-          {/* Brand Row */}
-          <div className="flex items-center justify-between px-2">
-            <div className="flex items-center gap-2.5">
-              <OndaMark size={24} />
-              <span className="text-[15px] font-semibold tracking-[0.005em]">Onda</span>
+    <div
+      className="h-screen w-screen flex flex-col overflow-hidden"
+      style={{
+        background: "var(--bg-canvas)",
+        border: "1px solid var(--border-hairline)",
+      }}
+    >
+      {/* Seamlessly Integrated Frameless Window Titlebar */}
+      <WindowTitlebar
+        sidebarSeam
+        left={
+          <>
+            <div data-tauri-drag-region className="flex items-center gap-2.5">
+              <OndaMark size={21} />
+              <span
+                data-tauri-drag-region
+                className="text-[14px] font-semibold tracking-[0.005em]"
+              >
+                Onda
+              </span>
             </div>
             <button
               type="button"
@@ -871,13 +877,25 @@ export function HubApp({
               className="onda-icon-btn w-7 h-7 rounded-[6px] flex items-center justify-center border-0 bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-raised)] active:scale-[0.98] cursor-pointer transition-[background-color,color,transform] duration-150"
             >
               {config.theme === "dark" ? (
-                <Sun size={14} strokeWidth={1.75} />
+                <Sun size={13.5} strokeWidth={1.75} />
               ) : (
-                <Moon size={14} strokeWidth={1.75} />
+                <Moon size={13.5} strokeWidth={1.75} />
               )}
             </button>
-          </div>
+          </>
+        }
+      />
 
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+      {/* Featherweight 214px Left Rail — flat on canvas, hairline right seam */}
+      <aside
+        className="w-[214px] shrink-0 h-full flex flex-col justify-between px-3.5 pt-3 pb-5"
+        style={{
+          background: "var(--bg-canvas)",
+          borderRight: "1px solid var(--border-hairline)",
+        }}
+      >
+        <div className="space-y-4">
           {/* Primary Navigation */}
           <nav className="space-y-0.5" aria-label="Hauptnavigation">
             {navItems.map((item) => {
@@ -2791,6 +2809,7 @@ export function HubApp({
           )}
         </div>
       </main>
+      </div>
     </div>
   );
 }
