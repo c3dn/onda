@@ -109,17 +109,68 @@ pub async fn download_and_launch_update(
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new(&dest)
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let current_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+            .unwrap_or_else(|| r"$env:LOCALAPPDATA\Onda\onda.exe".to_string());
+        let installer_str = dest.to_string_lossy().replace('\'', "''");
+        let relaunch_str = current_exe.replace('\'', "''");
+
+        // Wait for Onda to close, run NSIS silently (/S) for true zero-click in-place upgrade, then relaunch!
+        let script = format!(
+            "Start-Sleep -Milliseconds 900; \
+             $p = Start-Process -FilePath '{installer}' -ArgumentList '/S' -Wait -PassThru; \
+             Start-Sleep -Milliseconds 500; \
+             if (Test-Path '{relaunch}') {{ Start-Process -FilePath '{relaunch}' }} \
+             elseif (Test-Path \"$env:LOCALAPPDATA\\Onda\\onda.exe\") {{ Start-Process -FilePath \"$env:LOCALAPPDATA\\Onda\\onda.exe\" }}",
+            installer = installer_str,
+            relaunch = relaunch_str
+        );
+
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("Installer konnte nicht gestartet werden: {}", e))?;
+            .map_err(|e| format!("Silent In-Place-Update konnte nicht gestartet werden: {}", e))?;
     }
 
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg(&dest)
-            .spawn()
-            .map_err(|e| format!("DMG konnte nicht geöffnet werden: {}", e))?;
+        let dmg_str = dest.to_string_lossy().replace('\'', "'\\''");
+        let app_target = "/Applications/Onda.app";
+
+        // Attempt silent in-place bundle swap in /Applications; fallback to opening the DMG cleanly
+        if std::path::Path::new(app_target).exists() {
+            let script = format!(
+                "sleep 1; \
+                 MNT=$(mktemp -d /tmp/onda-update.XXXXXX); \
+                 if hdiutil attach -nobrowse -quiet -mountpoint \"$MNT\" '{dmg}'; then \
+                   if [ -d \"$MNT/Onda.app\" ]; then \
+                     rm -rf '{target}.old' && mv '{target}' '{target}.old' && \
+                     cp -R \"$MNT/Onda.app\" '{target}' && rm -rf '{target}.old'; \
+                   fi; \
+                   hdiutil detach -quiet \"$MNT\" || true; \
+                   rmdir \"$MNT\" 2>/dev/null || true; \
+                   open '{target}'; \
+                 else \
+                   open '{dmg}'; \
+                 fi",
+                dmg = dmg_str,
+                target = app_target
+            );
+            std::process::Command::new("sh")
+                .args(["-c", &script])
+                .spawn()
+                .map_err(|e| format!("macOS In-Place-Update fehlgeschlagen: {}", e))?;
+        } else {
+            std::process::Command::new("open")
+                .arg(&dest)
+                .spawn()
+                .map_err(|e| format!("DMG konnte nicht geöffnet werden: {}", e))?;
+        }
     }
 
     Ok(())

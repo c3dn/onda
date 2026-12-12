@@ -915,18 +915,22 @@ pub async fn install_online_update(
 ) -> Result<(), String> {
     crate::updater::download_and_launch_update(&app, &download_url, &asset_name).await?;
 
-    // On Windows, stop local servers and exit so the NSIS installer can upgrade cleanly in place
-    #[cfg(target_os = "windows")]
+    // Stop local servers and exit so the silent in-place updater can replace & relaunch cleanly
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        state.engine.stop_all();
-        let app_clone = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            app_clone.exit(0);
-        });
+        let should_exit = cfg!(target_os = "windows")
+            || std::path::Path::new("/Applications/Onda.app").exists();
+        if should_exit {
+            state.engine.stop_all();
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                app_clone.exit(0);
+            });
+        }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = state;
     }
