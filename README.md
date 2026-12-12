@@ -1,62 +1,110 @@
-# Onda
+<p align="center">
+  <img src="docs/logo.png" width="76" height="76" alt="Onda app icon" />
+</p>
 
-**Instant, minimalist voice-to-text dictation with AI cleanup — built in Rust & Tauri v2 for Windows Gaming PCs and Apple Silicon Macs.**
+<h1 align="center">Onda</h1>
 
-Onda is an open-source, high-craft alternative to Wispr Flow. Hold a global shortcut anywhere on your desktop, speak naturally in German or English (including mixed Denglisch), and Onda streams audio while you talk, removes filler words, resolves self-corrections, and pastes clean text straight into your active app.
+<p align="center">
+  Fast, local-first voice dictation for Windows and macOS.<br />
+  Hold a key, speak naturally, let go. Clean text lands right where your cursor is.
+</p>
 
----
+<p align="center">
+  <a href="https://github.com/c3dn/onda/releases/latest"><strong>Download</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#how-it-works">How it works</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#speed-modes">Speed modes</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#building-from-source">Build from source</a>
+</p>
 
-## Highlights
+<p align="center">
+  <a href="https://github.com/c3dn/onda/releases/latest"><img src="https://img.shields.io/github/v/release/c3dn/onda?style=flat-square&color=E8A458&labelColor=121215" alt="Latest release" /></a>
+  <a href="https://github.com/c3dn/onda/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/c3dn/onda/ci.yml?style=flat-square&label=build&labelColor=121215" alt="CI status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/c3dn/onda?style=flat-square&color=5AC890&labelColor=121215" alt="MIT License" /></a>
+</p>
 
-- **3 Speed & VRAM Profiles**
-  - **Hybrid Instant (Recommended):** Local GPU `Whisper Large v3 Turbo` (CUDA / Metal) + **OpenRouter** cleanup (`google/gemini-2.5-flash-lite`, `openai/gpt-4.1-nano`, etc.) — ~200–300 ms latency, **0 MB LLM VRAM**.
-  - **100 % Local (Zero-Cloud):** Local `Whisper Large v3 Turbo` + `Qwen3 1.7B / 4B` (with **Idle VRAM Auto-Unload** while gaming) or **0-ms Rust Instant Cleanup** (deterministic filler & punctuation cleanup with 0 MB VRAM).
-  - **Ultra-Light (0 % GPU Load):** **Groq Whisper Large v3 Turbo** + **OpenRouter** — zero local models, zero fan spin while gaming or on MacBook battery.
-- **Built for Instant Response**
-  - **Live Chunked Streaming:** Long dictations (> 3.5 s) are segmented at natural silence pauses and transcribed while you are still speaking.
-  - **Automatic CUDA / Metal GPU Setup:** Auto-detects NVIDIA RTX (bundles required CUDA runtime DLLs alongside `whisper-server`), AMD/Intel Vulkan, and Apple Silicon Metal.
-  - **Pooled Keep-Alive HTTP & Greedy Whisper Turbo:** Minimizes overhead per dictation.
-- **Obsidian Minimal Design**
-  - **Zero-UI Floating Pill:** Always-on-top obsidian glass capsule with a live 16-bar audio waveform that never steals focus from your active app.
-  - **Guided 4-Step Onboarding & Interactive Sandbox:** Hardware detection, 1-click engine/model setup, live microphone check, and safe practice sandbox with raw-vs.-cleaned comparison.
-  - **Flow Stream, Undo AI Edit, Personal Dictionary & Voice Snippets:** Custom terms are injected into both Whisper's prompt and the cleanup `<glossary>`.
-  - **Built-in Online Updater:** Automatically checks GitHub Releases and installs new Windows `.exe` / macOS `.dmg` updates in one click.
+<br />
 
----
+<p align="center">
+  <img src="docs/screenshots/home.png" alt="Onda Home — Flow Stream" width="860" />
+</p>
 
-## Installation
+## Why Onda
 
-Download the latest All-in-One Installer from [Releases](https://github.com/c3dn/onda/releases):
+I really like how tools like Wispr Flow feel: hold one shortcut in Slack, VS Code, or a browser, talk normally in German or English (including mixed Denglisch), and get clean, punctuated text without filler words or self-corrections. I didn't want a monthly subscription or mandatory cloud audio recording just to type with my voice, especially when my Windows PC has an RTX GPU and my MacBook has Apple Silicon sitting right there.
 
-- **Windows (x64):** `Onda_*_x64-setup.exe` (~2.2 MB — auto-downloads GPU-matched CUDA/Vulkan engine on first run)
-- **macOS (Apple Silicon):** `Onda_*_aarch64.dmg` (includes native Apple Metal `whisper-server` + `llama-server`)
+So I built Onda in Rust and Tauri. The installer is ~2 MB, audio capture and shortcuts run natively, and you decide whether everything stays 100% offline on your GPU or pairs local Whisper with a fast cleanup API like OpenRouter so your GPU VRAM stays free while gaming or on battery.
 
----
+<br />
 
-## Development
+<p align="center">
+  <img src="docs/screenshots/pill.png" alt="Onda Floating Pill states" width="860" />
+</p>
 
-### Prerequisites
+## How it works
 
-- **Node.js 22+**
-- **Rust (stable)** via [rustup.rs](https://rustup.rs)
-- **Windows:** Visual Studio Build Tools (C++ workload) & WebView2
-- **macOS:** Xcode Command Line Tools (`xcode-select --install`)
+- **Hold to talk, double-tap for hands-free.** Hold your shortcut (default `Alt + Space`) to dictate a quick message and release to paste. Double-tap it quickly to lock hands-free mode for longer notes, then tap once to finish.
+- **Subtle sound cues.** Soft, synthesized acoustic tones let you hear start, hands-free lock, and paste without looking down at the screen (can be muted in settings).
+- **Chunked streaming.** On longer dictations, Onda splits audio at natural pauses and transcribes in the background while you're still talking, so there is barely any wait once you let go.
+- **Zero-focus floating pill.** A tiny always-on-top capsule at the bottom of your screen shows a live waveform while listening without stealing focus from your editor or game, then restores your previous clipboard after pasting.
+- **Undo AI edit, dictionary & snippets.** Every dictation keeps both the raw transcript and the cleaned version so you can revert with one click. Custom terms (names, tools, jargon) are passed directly into Whisper and the cleanup prompt, and spoken triggers expand into full text snippets.
 
-### Run Locally
+<br />
+
+<p align="center">
+  <img src="docs/screenshots/sandbox.png" alt="Onda Onboarding Live Sandbox" width="860" />
+</p>
+
+## Speed modes
+
+You can switch between three setups during onboarding or anytime in Settings:
+
+| Mode | Speech-to-Text | Cleanup | Typical latency | Local VRAM |
+| :--- | :--- | :--- | :--- | :--- |
+| **Hybrid Instant** | Local Whisper Turbo (CUDA / Metal) | OpenRouter (`gemini-2.5-flash-lite`, etc.) | ~250–350 ms | ~850 MB (0 MB LLM) |
+| **100% Local** | Local Whisper Turbo (CUDA / Metal) | Local Qwen3 (`1.7B` / `4B`) or 0-ms Rust Instant | ~100–500 ms | 0.8–3.4 GB (auto-unloads when idle) |
+| **Ultra-Light** | Groq Whisper Large v3 Turbo | OpenRouter | ~300–450 ms | 0 MB |
+
+On first start, Onda automatically warms up the GPU shader cache (Blackwell CUDA PTX / Apple Metal) so even your very first dictation feels snappy. If you use a local cleanup LLM, an idle watchdog unloads it automatically after a few minutes so games get your full VRAM back.
+
+<br />
+
+<p align="center">
+  <img src="docs/screenshots/models.png" alt="Onda Local Models and Engine manager" width="860" />
+</p>
+
+## Install
+
+Grab the installer from the [latest release](https://github.com/c3dn/onda/releases/latest):
+
+- **Windows (x64):** `Onda_*_x64-setup.exe` — detects NVIDIA CUDA / Vulkan on first launch and downloads the matching `whisper-server` + runtime DLLs automatically. No Python, no Ollama, no terminal steps.
+- **macOS (Apple Silicon):** `Onda_*_aarch64.dmg` — ships with native Apple Metal `whisper-server` and `llama-server` already bundled inside the app. On first open, right-click → **Open** (builds aren't notarized yet) and grant Microphone + Accessibility access so auto-paste works.
+
+Onda also includes a built-in online updater that checks GitHub Releases and installs new versions right from Settings.
+
+<p align="center">
+  <img src="docs/screenshots/onboarding.png" alt="Onda Onboarding Hardware Detection" width="860" />
+</p>
+
+## Building from source
+
+You'll need **Node.js 22+**, **Rust (stable)**, and your OS build tools (Visual Studio C++ Build Tools on Windows, Xcode Command Line Tools on macOS).
 
 ```bash
+git clone https://github.com/c3dn/onda.git
+cd onda
 npm install
 npm run tauri:dev
 ```
 
-### Build Installer
+To build a release installer locally:
 
 ```bash
 npm run tauri:build
 ```
 
----
-
 ## License
 
-MIT © 2026 [c3dn](https://github.com/c3dn)
+[MIT](LICENSE)

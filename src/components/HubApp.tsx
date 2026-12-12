@@ -739,10 +739,14 @@ export function HubApp({
                 style={{ color: "var(--ink-tertiary)" }}
               >
                 <span>
-                  Halte <span className="onda-kbd mx-1">{config.hotkey}</span> in jeder App zum Diktieren.
+                  Halte <span className="onda-kbd mx-1">{config.hotkey}</span> zum Sprechen oder tippe 2× für Hands-Free.
                 </span>
                 <span className="font-mono-num">
-                  {config.hotkeyMode === "pushToTalk" ? "Push-to-Talk" : "Toggle"}
+                  {config.hotkeyMode === "smart"
+                    ? "Smart · Halten + 2×"
+                    : config.hotkeyMode === "pushToTalk"
+                      ? "Push-to-Talk"
+                      : "Toggle"}
                 </span>
               </footer>
             </div>
@@ -1371,7 +1375,7 @@ export function HubApp({
 
                   <SettingRow
                     title="Auslösemodus"
-                    description="Push-to-Talk (halten) oder Toggle (einmal drücken)."
+                    description="Smart: Gedrückt halten & loslassen, oder 2× tippen für Hands-Free (1× zum Stoppen)."
                   >
                     <select
                       value={config.hotkeyMode}
@@ -1379,10 +1383,11 @@ export function HubApp({
                         onConfigChange({ ...config, hotkeyMode: e.target.value as HotkeyMode })
                       }
                       className="onda-input"
-                      style={{ width: "190px" }}
+                      style={{ width: "220px" }}
                     >
-                      <option value="pushToTalk">Push-to-Talk (Halten)</option>
-                      <option value="toggle">Toggle (Ein/Aus)</option>
+                      <option value="smart">Smart (Halten + 2× Hands-Free)</option>
+                      <option value="pushToTalk">Nur Push-to-Talk (Halten)</option>
+                      <option value="toggle">Nur Toggle (Ein/Aus)</option>
                     </select>
                   </SettingRow>
 
@@ -1443,6 +1448,16 @@ export function HubApp({
                     <Toggle
                       checked={config.restoreClipboard}
                       onChange={(v) => onConfigChange({ ...config, restoreClipboard: v })}
+                    />
+                  </SettingRow>
+
+                  <SettingRow
+                    title="Sound-Feedback"
+                    description="Dezenter Studio-Ton beim Starten, Hands-Free-Einrasten und Einfügen."
+                  >
+                    <Toggle
+                      checked={config.soundFeedback ?? true}
+                      onChange={(v) => onConfigChange({ ...config, soundFeedback: v })}
                     />
                   </SettingRow>
 

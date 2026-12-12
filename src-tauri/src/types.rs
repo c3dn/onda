@@ -37,6 +37,7 @@ pub enum CleanupLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HotkeyMode {
+    Smart,
     PushToTalk,
     Toggle,
 }
@@ -110,6 +111,8 @@ pub struct OndaConfig {
     pub idle_unload_minutes: u32,
     #[serde(default = "default_true")]
     pub streaming_enabled: bool,
+    #[serde(default = "default_true")]
+    pub sound_feedback: bool,
 }
 
 impl Default for OndaConfig {
@@ -121,7 +124,7 @@ impl Default for OndaConfig {
             } else {
                 "Alt+Space".to_string()
             },
-            hotkey_mode: HotkeyMode::PushToTalk,
+            hotkey_mode: HotkeyMode::Smart,
             language: DictationLanguage::Auto,
             cleanup_level: CleanupLevel::Light,
             selected_stt_model: "whisper-large-v3-turbo-q5_0".to_string(),
@@ -145,6 +148,7 @@ impl Default for OndaConfig {
             groq_api_key: String::new(),
             idle_unload_minutes: default_idle_unload_minutes(),
             streaming_enabled: true,
+            sound_feedback: true,
         }
     }
 }

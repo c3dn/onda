@@ -1,6 +1,6 @@
 export type GpuBackend = "cuda" | "vulkan" | "metal" | "cpu";
 export type CleanupLevel = "raw" | "light" | "polished";
-export type HotkeyMode = "pushToTalk" | "toggle";
+export type HotkeyMode = "smart" | "pushToTalk" | "toggle";
 export type DictationLanguage = "auto" | "de" | "en";
 export type ModelKind = "stt" | "llm";
 export type SttProvider = "local" | "groq";
@@ -52,6 +52,7 @@ export interface OndaConfig {
   groqApiKey: string;
   idleUnloadMinutes: number;
   streamingEnabled: boolean;
+  soundFeedback: boolean;
 }
 
 export interface ModelSpec {

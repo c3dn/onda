@@ -948,7 +948,7 @@ export function OnboardingWizard({
                       border: "1px solid var(--border-hairline)",
                     }}
                   >
-                    {(["pushToTalk", "toggle"] as HotkeyMode[]).map((mode) => {
+                    {(["smart", "pushToTalk", "toggle"] as HotkeyMode[]).map((mode) => {
                       const active = config.hotkeyMode === mode;
                       return (
                         <button
@@ -961,7 +961,11 @@ export function OnboardingWizard({
                             color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
                           }}
                         >
-                          {mode === "pushToTalk" ? "Push-to-Talk" : "Toggle"}
+                          {mode === "smart"
+                            ? "Smart (Halten + 2×)"
+                            : mode === "pushToTalk"
+                              ? "Halten"
+                              : "Toggle"}
                         </button>
                       );
                     })}

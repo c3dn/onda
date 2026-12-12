@@ -7,6 +7,7 @@ use crate::pipeline::{
     apply_snippets, build_entry, cleanup_transcript, join_streaming_segments, shared_http_client,
     transcribe_wav, transcribe_wav_with_context,
 };
+use crate::sound::{play_cue, SoundCue};
 use crate::store::AppStore;
 use crate::types::{
     CleanupLevel, CleanupProvider, DictationEntry, DictionaryTerm, EngineStatus, HardwareInfo,
@@ -37,6 +38,9 @@ pub struct AppState {
     pub is_recording: Arc<AtomicBool>,
     pub is_processing: Arc<AtomicBool>,
     pub sandbox_mode: Arc<AtomicBool>,
+    pub hands_free_locked: Arc<AtomicBool>,
+    pub press_started_at: Mutex<Option<Instant>>,
+    pub last_tap_released_at: Mutex<Option<Instant>>,
     pub streaming: Mutex<Option<StreamingSession>>,
 }
 
@@ -84,6 +88,15 @@ pub fn emit_pill(app: &AppHandle, state: &AppState, status: PillStatus, message:
 }
 
 pub async fn begin_dictation_flow(app: AppHandle, state: Arc<AppState>) -> Result<(), String> {
+    begin_dictation_flow_with_cue(app, state, "Hört zu…", Some(SoundCue::Start)).await
+}
+
+pub async fn begin_dictation_flow_with_cue(
+    app: AppHandle,
+    state: Arc<AppState>,
+    pill_label: &str,
+    cue: Option<SoundCue>,
+) -> Result<(), String> {
     if state.is_processing.load(Ordering::SeqCst) {
         return Ok(());
     }
@@ -99,6 +112,9 @@ pub async fn begin_dictation_flow(app: AppHandle, state: Arc<AppState>) -> Resul
 
     state.engine.touch_activity();
     let cfg = state.store.get_config();
+    if let Some(c) = cue {
+        play_cue(c, cfg.sound_feedback);
+    }
     if let Err(e) = state
         .audio
         .start_recording(cfg.microphone_name.clone(), app.clone())
@@ -184,8 +200,19 @@ pub async fn begin_dictation_flow(app: AppHandle, state: Arc<AppState>) -> Resul
         }
     }
 
-    emit_pill(&app, &state, PillStatus::Listening, "Hört zu…");
+    emit_pill(&app, &state, PillStatus::Listening, pill_label);
     Ok(())
+}
+
+pub fn cancel_dictation_silent(app: &AppHandle, state: &AppState) {
+    state.is_recording.store(false, Ordering::SeqCst);
+    state.hands_free_locked.store(false, Ordering::SeqCst);
+    if let Some(session) = state.streaming.lock().unwrap().take() {
+        session.stop_flag.store(true, Ordering::SeqCst);
+        session.handle.abort();
+    }
+    state.audio.cancel_recording();
+    emit_pill(app, state, PillStatus::Hidden, "");
 }
 
 pub async fn finish_dictation_flow(
@@ -196,8 +223,10 @@ pub async fn finish_dictation_flow(
         return Ok(None);
     }
 
+    state.hands_free_locked.store(false, Ordering::SeqCst);
     state.is_processing.store(true, Ordering::SeqCst);
     state.engine.touch_activity();
+    play_cue(SoundCue::Stop, state.store.get_config().sound_feedback);
 
     // Signal streaming worker not to launch new chunks (any in-flight chunk finishes cleanly)
     let streaming_session = state.streaming.lock().unwrap().take();
@@ -355,6 +384,7 @@ pub async fn finish_dictation_flow(
 
     state.engine.touch_activity();
     state.is_processing.store(false, Ordering::SeqCst);
+    play_cue(SoundCue::Done, cfg.sound_feedback);
     emit_pill(
         &app,
         &state,
@@ -668,13 +698,9 @@ pub async fn stop_dictation(
 
 #[tauri::command]
 pub fn cancel_dictation(app: AppHandle, state: State<'_, Arc<AppState>>) {
-    state.is_recording.store(false, Ordering::SeqCst);
-    if let Some(session) = state.streaming.lock().unwrap().take() {
-        session.stop_flag.store(true, Ordering::SeqCst);
-        session.handle.abort();
-    }
-    state.audio.cancel_recording();
-    emit_pill(&app, &state, PillStatus::Hidden, "");
+    *state.press_started_at.lock().unwrap() = None;
+    *state.last_tap_released_at.lock().unwrap() = None;
+    cancel_dictation_silent(&app, &state);
 }
 
 #[tauri::command]

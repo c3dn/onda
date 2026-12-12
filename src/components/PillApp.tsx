@@ -57,12 +57,15 @@ export function PillApp() {
   }, []);
 
   const isListening = pill.status === "listening";
+  const isHandsFree = isListening && pill.message.toLowerCase().includes("hands-free");
   const isProcessing = pill.status === "transcribing" || pill.status === "cleaning";
   const isDone = pill.status === "done";
   const isError = pill.status === "error";
 
-  const borderColor = isListening
-    ? "rgba(240, 100, 88, 0.72)"
+  const borderColor = isHandsFree
+    ? "rgba(232, 164, 88, 0.78)"
+    : isListening
+      ? "rgba(240, 100, 88, 0.72)"
     : isProcessing
       ? "rgba(232, 164, 88, 0.64)"
       : isDone
@@ -111,7 +114,22 @@ export function PillApp() {
         {/* Center Waveform or Copy */}
         <div className="flex-1 flex items-center justify-center min-w-0">
           {isListening ? (
-            <LiveWaveform bars={audio.bars} mode="listening" height={20} barCount={16} />
+            <div className="flex items-center gap-2 min-w-0">
+              <LiveWaveform
+                bars={audio.bars}
+                mode="listening"
+                height={20}
+                barCount={isHandsFree ? 10 : 16}
+              />
+              {isHandsFree && (
+                <span
+                  className="text-[10.5px] font-medium px-1.5 py-0.5 rounded-full shrink-0"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                >
+                  Hands-Free
+                </span>
+              )}
+            </div>
           ) : isProcessing ? (
             <div className="flex items-center gap-2 min-w-0">
               <LiveWaveform bars={INITIAL_BARS} mode="processing" height={15} barCount={10} />
