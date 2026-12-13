@@ -1,0 +1,22 @@
+schema_version: 1
+repo: c3dn/onda
+visibility: public
+kind: desktop-app
+owner: nyxta-core
+description: Local-first desktop voice dictation studio for Windows and macOS (Rust, Tauri v2, React).
+private_bindings: c3dn/nyxta-cloud:services.yaml
+runbook: README.md
+services:
+  - id: onda
+    name: Onda
+    category: platform
+    status: active
+    environment: prod
+    criticality: P2-Internal
+    hosting: github-releases
+    auth: Local
+    endpoints:
+      - https://github.com/c3dn/onda/releases
+    runbook: README.md
+    depends_on: []
+    tech_stack: Rust, Tauri v2, React, TypeScript, whisper.cpp, llama.cpp
