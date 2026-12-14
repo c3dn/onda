@@ -42,6 +42,7 @@ import type {
   GpuBackend,
   HardwareInfo,
   HotkeyMode,
+  ModelRuntime,
   ModelSpec,
   OndaConfig,
   SnippetItem,
@@ -276,6 +277,12 @@ function formatBytesMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
 }
 
+function formatModelRuntime(runtime: ModelRuntime): string {
+  if (runtime === "llama-asr") return "Qwen3-ASR · llama.cpp";
+  if (runtime === "whisper") return "Whisper.cpp";
+  return "llama.cpp";
+}
+
 function formatRelativeTime(iso: string): string {
   const date = new Date(iso);
   const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
@@ -470,6 +477,19 @@ export function HubApp({
   );
   const sttModels = useMemo(() => models.filter((m) => m.kind === "stt"), [models]);
   const llmModels = useMemo(() => models.filter((m) => m.kind === "llm"), [models]);
+  const activeSttSpec = useMemo(
+    () => sttModels.find((m) => m.id === config.selectedSttModel),
+    [sttModels, config.selectedSttModel],
+  );
+  const activeEngineDownloads = useMemo(
+    () =>
+      Object.values(downloads).filter(
+        (d) =>
+          d.id.startsWith("engine-") &&
+          (d.status === "downloading" || d.status === "extracting"),
+      ),
+    [downloads],
+  );
 
   const handleCopy = async (id: string, text: string) => {
     await ondaApi.copyText(text);
@@ -742,6 +762,10 @@ export function HubApp({
       m.sizeMb >= 1024 ? `${(m.sizeMb / 1024).toFixed(2)} GB` : `${m.sizeMb} MB`;
     const rowError = dl?.status === "error" ? dl.error : modelErrors[m.id];
     const progressRatio = dl ? Math.min(100, Math.max(0, dl.percent)) / 100 : 0;
+    const isRecommended =
+      m.id === hardware.recommendedSttModel || m.id === hardware.recommendedLlmModel;
+    const exceedsDetectedVram =
+      hardware.gpuVramGb !== null && m.minVramGb > hardware.gpuVramGb + 0.5;
 
     return (
       <div key={m.id} className="group py-3 px-0 onda-hairline-b space-y-2.5">
@@ -750,13 +774,20 @@ export function HubApp({
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[14px] font-medium">{m.name}</span>
               {m.isActive && <span className="onda-tag-accent">Aktiv</span>}
+              {isRecommended && <span className="onda-tag">Empfohlen für deine GPU</span>}
               {m.isInstalled && !m.isActive && <span className="onda-tag">Installiert</span>}
             </div>
             <p className="text-[13px] m-0 max-w-[60ch]" style={{ color: "var(--ink-secondary)" }}>
               {m.description}
             </p>
             <div className="text-[11.5px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
-              {m.kind.toUpperCase()} · {sizeText} · ab {m.minVramGb} GB VRAM/RAM
+              {formatModelRuntime(m.runtime)} · {sizeText} · ab {m.minVramGb} GB VRAM/RAM
+              {exceedsDetectedVram && hardware.gpuVramGb !== null && (
+                <span style={{ color: "var(--accent)" }}>
+                  {" "}
+                  · über erkanntem VRAM ({hardware.gpuVramGb} GB)
+                </span>
+              )}
             </div>
           </div>
 
@@ -830,9 +861,9 @@ export function HubApp({
             >
               <span>
                 {dl.status === "extracting"
-                  ? "Entpackt…"
+                  ? dl.label || "Entpackt…"
                   : dl.totalBytes > 0
-                    ? `${formatBytesMb(dl.downloadedBytes)} / ${formatBytesMb(dl.totalBytes)} · ${dl.percent.toFixed(0)} %`
+                    ? `${dl.label && dl.label !== m.name ? `${dl.label} · ` : ""}${formatBytesMb(dl.downloadedBytes)} / ${formatBytesMb(dl.totalBytes)} · ${dl.percent.toFixed(0)} %`
                     : `${dl.percent.toFixed(0)} %`}
               </span>
               {dl.status === "downloading" && (
@@ -1863,7 +1894,13 @@ export function HubApp({
                             : "onda-led-idle"
                       }`}
                     />
-                    <span>Whisper-Server</span>
+                    <span>
+                      {sttProvider === "groq"
+                        ? "STT-Engine"
+                        : activeSttSpec?.runtime === "llama-asr"
+                          ? "Qwen3-ASR Server"
+                          : "Whisper-Server"}
+                    </span>
                   </div>
                   <div className="text-[13.5px] font-medium">
                     {sttProvider === "groq"
@@ -1936,6 +1973,38 @@ export function HubApp({
                   </div>
                 </div>
               </div>
+
+              {activeEngineDownloads.length > 0 && (
+                <div className="onda-well-sm p-3.5 space-y-2.5">
+                  {activeEngineDownloads.map((edl) => {
+                    const ratio =
+                      edl.status === "extracting"
+                        ? 1
+                        : Math.min(100, Math.max(0, edl.percent)) / 100;
+                    return (
+                      <div key={edl.id} className="space-y-1.5">
+                        <div
+                          className="flex items-center justify-between text-[12px] font-mono-num"
+                          style={{ color: "var(--ink-secondary)" }}
+                        >
+                          <span>{edl.label}</span>
+                          <span>
+                            {edl.status === "extracting"
+                              ? "Läuft…"
+                              : `${edl.percent.toFixed(0)} % · ${edl.speedMbS.toFixed(1)} MB/s`}
+                          </span>
+                        </div>
+                        <div className="onda-progress-track">
+                          <div
+                            className="onda-progress-fill"
+                            style={{ transform: `scaleX(${ratio})` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {engineStatus.lastError && (
                 <div
@@ -2042,7 +2111,7 @@ export function HubApp({
                         className="onda-input"
                         style={{ width: "220px" }}
                       >
-                        <option value="local">Lokal (Whisper.cpp)</option>
+                        <option value="local">Lokal (Whisper / Qwen3-ASR)</option>
                         <option value="groq">Groq Cloud (0 MB VRAM)</option>
                       </select>
                     )}
@@ -2155,7 +2224,7 @@ export function HubApp({
                 <div className="onda-hairline-t">
                   <SettingRow
                     title="Bereinigungs-Provider"
-                    description="OpenRouter für geringste Latenz, lokales Qwen3 oder 0-ms Rust Instant."
+                    description="OpenRouter für geringste Latenz, lokales KI-Modell (Gemma 4 / Qwen3.5 / Qwen3) oder 0-ms Rust Instant."
                     isLabelForControl
                   >
                     {({ labelId, controlId }) => (
@@ -2176,7 +2245,7 @@ export function HubApp({
                         style={{ width: "220px" }}
                       >
                         <option value="openrouter">OpenRouter (Schnell)</option>
-                        <option value="local">Lokal (Qwen3 · Zero-Cloud)</option>
+                        <option value="local">Lokal (LLM · Zero-Cloud)</option>
                         <option value="instant">Rust Instant (0 ms)</option>
                       </select>
                     )}

@@ -89,10 +89,31 @@
   --selection-ink: #f5f3ec;
 
   /* Floating Overlay Shadows (Calibrated for 292×68 transparent HUD window — zero edge clipping) */
+  --pill-surface: #131318;
+  --pill-surface-sheen: linear-gradient(
+    180deg,
+    rgba(255, 253, 247, 0.055) 0%,
+    rgba(0, 0, 0, 0.1) 100%
+  );
+  --pill-ring: rgba(255, 253, 247, 0.14);
+  --pill-ring-command: rgba(233, 162, 78, 0.28);
+  --pill-ring-ok: rgba(86, 201, 142, 0.28);
+  --pill-ring-error: rgba(241, 99, 87, 0.3);
+  --pill-well-bg: #08080b;
+  --pill-well-inset:
+    inset 0 1px 2.5px rgba(0, 0, 0, 0.72),
+    inset 0 0 0 1px rgba(255, 253, 247, 0.045),
+    inset 0 -1px 0 rgba(255, 253, 247, 0.055);
+  --pill-axis: rgba(245, 243, 236, 0.13);
+  --pill-bar-idle: rgba(245, 243, 236, 0.3);
+  --pill-bar-live-hot: #ff8e82;
+  --pill-bar-command-hot: #f6c478;
   --shadow-pill:
-    0 8px 14px -3px rgba(0, 0, 0, 0.64),
-    0 2px 6px -1px rgba(0, 0, 0, 0.45),
-    inset 0 1px 0 rgba(255, 253, 247, 0.09);
+    0 10px 16px -6px rgba(0, 0, 0, 0.78),
+    0 4px 8px -2px rgba(0, 0, 0, 0.56),
+    0 1px 2px rgba(0, 0, 0, 0.44),
+    inset 0 1px 0 rgba(255, 253, 247, 0.13),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.5);
   --shadow-floating:
     0 18px 38px -8px rgba(0, 0, 0, 0.66),
     0 6px 14px -4px rgba(0, 0, 0, 0.45),
@@ -168,10 +189,31 @@
   --selection-ink: #161513;
 
   /* Floating Overlay Shadows (Calibrated for 292×68 transparent HUD window — zero edge clipping) */
+  --pill-surface: #fbfaf6;
+  --pill-surface-sheen: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.9) 0%,
+    rgba(22, 21, 19, 0.03) 100%
+  );
+  --pill-ring: rgba(22, 21, 19, 0.145);
+  --pill-ring-command: rgba(154, 83, 10, 0.3);
+  --pill-ring-ok: rgba(22, 107, 65, 0.28);
+  --pill-ring-error: rgba(186, 47, 35, 0.32);
+  --pill-well-bg: #ebe8df;
+  --pill-well-inset:
+    inset 0 1px 2px rgba(22, 21, 19, 0.11),
+    inset 0 0 0 1px rgba(22, 21, 19, 0.06),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.82);
+  --pill-axis: rgba(22, 21, 19, 0.14);
+  --pill-bar-idle: rgba(22, 21, 19, 0.25);
+  --pill-bar-live-hot: #d63c2f;
+  --pill-bar-command-hot: #b8660f;
   --shadow-pill:
-    0 8px 14px -3px rgba(22, 21, 19, 0.18),
-    0 2px 6px -1px rgba(22, 21, 19, 0.1),
-    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    0 10px 16px -6px rgba(22, 21, 19, 0.22),
+    0 4px 8px -2px rgba(22, 21, 19, 0.12),
+    0 1px 2px rgba(22, 21, 19, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    inset 0 -1px 0 rgba(22, 21, 19, 0.07);
   --shadow-floating:
     0 18px 38px -8px rgba(22, 21, 19, 0.18),
     0 6px 14px -4px rgba(22, 21, 19, 0.1),
@@ -213,11 +255,20 @@ body {
 }
 
 html.pill-document,
-body.pill-body {
+body.pill-body,
+html.pill-document #pill-root {
   background: transparent !important;
   overflow: hidden;
   width: 100%;
   height: 100%;
+}
+
+html.pill-document[data-preview-backdrop="dark"] {
+  background: radial-gradient(circle at 50% 35%, #20232b 0%, #14161b 100%) !important;
+}
+
+html.pill-document[data-preview-backdrop="light"] {
+  background: radial-gradient(circle at 50% 35%, #eceae4 0%, #dcd9d0 100%) !important;
 }
 
 ::selection {
@@ -1109,55 +1160,300 @@ select.onda-input option {
    Single-elevation strategy: 1px semantic ring integrated into box-shadow
    ============================================================================ */
 
-.onda-hud {
-  --hud-ring: var(--border-subtle);
-  width: 270px;
-  height: 40px;
+.onda-hud-viewport {
+  width: 100%;
+  height: 100%;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 10px;
+  justify-content: center;
+  padding-bottom: 6px;
+  background: transparent;
+}
+
+.onda-hud {
+  --hud-ring: var(--pill-ring);
+  --hud-surface: var(--pill-surface);
+  width: 244px;
+  max-width: 266px;
+  height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px;
   border-radius: var(--radius-xl);
-  background: var(--bg-surface);
+  background-color: var(--hud-surface);
+  background-image: var(--pill-surface-sheen);
   box-shadow:
     0 0 0 1px var(--hud-ring),
     var(--shadow-pill);
+  animation: onda-hud-enter 180ms var(--ease-out) both;
   transition:
+    width 190ms var(--ease-out),
     background-color 180ms var(--ease-out),
     box-shadow 180ms var(--ease-out);
 }
 
-.onda-hud[data-state="listening"] {
-  --hud-ring: var(--signal-live-ring);
+.onda-hud[data-state="idle"] {
+  width: max-content;
+  min-width: 112px;
+  max-width: 220px;
+  padding-right: 13px;
 }
 
-.onda-hud[data-state="handsfree"],
-.onda-hud[data-state="processing"] {
-  --hud-ring: var(--accent-ring);
+.onda-hud[data-state="listening"] {
+  --hud-ring: var(--pill-ring);
+  width: 244px;
+}
+
+.onda-hud[data-state="handsfree"] {
+  --hud-ring: var(--pill-ring-command);
+  width: 266px;
 }
 
 .onda-hud[data-state="command"] {
-  --hud-ring: var(--accent-ring);
-  background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+  --hud-ring: var(--pill-ring-command);
+  --hud-surface: color-mix(in srgb, var(--accent) 4.5%, var(--pill-surface));
+  width: 266px;
+}
+
+.onda-hud[data-state="command"][data-phase="processing"] {
+  width: max-content;
+  min-width: 212px;
+  max-width: 264px;
+  padding-right: 13px;
+}
+
+.onda-hud[data-state="processing"] {
+  --hud-ring: var(--pill-ring-command);
+  width: max-content;
+  min-width: 180px;
+  max-width: 256px;
+  padding-right: 13px;
 }
 
 .onda-hud[data-state="done"] {
-  --hud-ring: var(--signal-ok-ring);
+  --hud-ring: var(--pill-ring-ok);
+  width: 184px;
+  padding-right: 11px;
+}
+
+.onda-hud[data-state="done"][data-compact="true"] {
+  width: 136px;
 }
 
 .onda-hud[data-state="error"] {
-  --hud-ring: var(--signal-live-ring);
+  --hud-ring: var(--pill-ring-error);
+  width: max-content;
+  min-width: 148px;
+  max-width: 264px;
+  padding-right: 14px;
 }
 
+/* Machined Recessed Status Socket (26×26px, exact concentric 4px radius: 10px outer - 6px pad) */
+.onda-hud-socket {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--pill-well-bg);
+  box-shadow: var(--pill-well-inset);
+  transition: background-color 160ms var(--ease-out);
+}
+
+.onda-hud-socket[data-tone="ok"] {
+  background: var(--signal-ok-soft);
+  box-shadow: inset 0 0 0 1px var(--signal-ok-ring);
+}
+
+.onda-hud-socket[data-tone="error"] {
+  background: var(--signal-live-soft);
+  box-shadow: inset 0 0 0 1px var(--signal-live-ring);
+}
+
+/* Architectural Tally LED inside HUD socket (audio-reactive opacity/scale) */
+.onda-hud-led {
+  display: block;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-xs);
+  will-change: transform, opacity;
+  transition: background-color 160ms var(--ease-out);
+}
+
+.onda-hud-led[data-tone="live"] {
+  background: var(--signal-live);
+  box-shadow: 0 0 0 3px var(--signal-live-soft);
+}
+
+.onda-hud-led[data-tone="accent"] {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.onda-hud-led[data-tone="idle"] {
+  background: var(--ink-tertiary);
+}
+
+/* Recessed Acoustic Meter Stage (26px tall, exact concentric 4px radius, subtle center zero-axis) */
 .onda-hud-meter {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  background: var(--pill-well-bg);
+  box-shadow: var(--pill-well-inset);
+  overflow: hidden;
+}
+
+.onda-hud-meter-compact {
+  width: 48px;
+  padding: 0 6px;
+  flex-shrink: 0;
+}
+
+.onda-hud-axis {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: 50%;
+  height: 1px;
+  transform: translateY(-0.5px);
+  background: var(--pill-axis);
+  pointer-events: none;
+}
+
+.onda-hud-bars {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 20px;
+}
+
+.onda-hud-bar {
+  width: 2px;
+  height: 20px;
+  border-radius: 1px;
+  background: var(--pill-bar-idle);
+  transform-origin: center;
+  transform: scaleY(0.12);
+  opacity: 0.44;
+  will-change: transform, opacity;
+}
+
+/* Compact Studio Mode Tag inside Pill (4px concentric radius) */
+.onda-hud-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 5.5px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.015em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-ring);
+  color: var(--accent);
+}
+
+/* Pill Right Telemetry & Tactile Cancel Action */
+.onda-hud-divider {
+  width: 1px;
+  height: 14px;
+  flex-shrink: 0;
+  background: var(--border-hairline);
+}
+
+.onda-hud-timer {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  min-width: 30px;
+  text-align: right;
+  color: var(--ink-primary);
+  opacity: 0.72;
+  transition: opacity 140ms var(--ease-out);
+}
+
+.onda-hud-timer[data-speaking="true"] {
+  opacity: 1;
+}
+
+.onda-hud-telemetry {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  text-align: right;
+  color: var(--ink-tertiary);
+}
+
+.onda-hud-cancel {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-well);
-  box-shadow: var(--well-inset);
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--ink-tertiary);
+  cursor: pointer;
+  flex-shrink: 0;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 80ms var(--ease-out),
+    color 80ms var(--ease-out),
+    transform 100ms var(--ease-out);
+}
+
+.onda-hud-cancel:hover {
+  background: var(--signal-live-soft);
+  color: var(--signal-live);
+}
+
+.onda-hud-cancel:active {
+  transform: scale(0.94);
+}
+
+.onda-hud-label {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: -0.004em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@keyframes onda-hud-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .onda-floating-dialog {

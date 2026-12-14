@@ -7,6 +7,52 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// Picks the optimal local STT + LLM pair for NVIDIA GPUs based on total VRAM (in GiB).
+/// Thresholds account for real driver-reported VRAM (e.g. RTX 5080 reports 16303 MiB = 15.92 GiB).
+#[allow(dead_code)]
+pub fn recommend_models_for_nvidia(vram_gb: f64) -> (&'static str, &'static str) {
+    if vram_gb >= 28.0 {
+        // 32+ GB (RTX 5090 / Workstation)
+        ("qwen3-asr-1.7b-bf16", "gemma-4-26b-a4b-it-ud-q4_k_xl")
+    } else if vram_gb >= 22.0 {
+        // 24 GB (RTX 4090 / 3090)
+        ("qwen3-asr-1.7b-bf16", "gemma-4-12b-it-q6_k")
+    } else if vram_gb >= 15.0 {
+        // 16 GB (RTX 5080 / 4080 / 4070 Ti Super)
+        ("qwen3-asr-1.7b-q8_0", "gemma-4-12b-it-q4_k_m")
+    } else if vram_gb >= 11.0 {
+        // 12 GB (RTX 5070 / 4070 / 3060 12 GB)
+        ("whisper-large-v3-turbo-fp16", "qwen3.5-9b-q4_k_m")
+    } else if vram_gb >= 7.5 {
+        // 8 GB (RTX 4060 / 3070)
+        ("whisper-large-v3-turbo-q8_0", "qwen3.5-4b-q4_k_m")
+    } else {
+        // <= 6 GB
+        ("whisper-large-v3-turbo-q5_0", "qwen3-1.7b-q4_k_m")
+    }
+}
+
+/// Picks the optimal local STT + LLM pair for Apple Silicon Macs based on Unified Memory (in GiB).
+#[allow(dead_code)]
+pub fn recommend_models_for_apple_silicon(total_memory_gb: f64) -> (&'static str, &'static str) {
+    if total_memory_gb >= 46.0 {
+        // 48–192 GB Unified Memory
+        ("qwen3-asr-1.7b-bf16", "gemma-4-26b-a4b-it-ud-q4_k_xl")
+    } else if total_memory_gb >= 30.0 {
+        // 32–36 GB Unified Memory
+        ("qwen3-asr-1.7b-q8_0", "gemma-4-12b-it-q6_k")
+    } else if total_memory_gb >= 22.0 {
+        // 24 GB Unified Memory
+        ("qwen3-asr-1.7b-q8_0", "gemma-4-12b-it-q4_k_m")
+    } else if total_memory_gb >= 15.0 {
+        // 16–18 GB Unified Memory
+        ("whisper-large-v3-turbo-q8_0", "qwen3.5-4b-q4_k_m")
+    } else {
+        // 8 GB Unified Memory
+        ("whisper-large-v3-turbo-q5_0", "qwen3-1.7b-q4_k_m")
+    }
+}
+
 pub fn detect_hardware() -> HardwareInfo {
     let mut sys = System::new_all();
     sys.refresh_cpu_all();
@@ -36,15 +82,12 @@ pub fn detect_hardware() -> HardwareInfo {
         } else {
             "Intel Mac GPU".to_string()
         };
-        let recommended_stt = if total_memory_gb >= 16.0 {
-            "whisper-large-v3-turbo-q8_0"
+        let (recommended_stt, recommended_llm) = if is_apple_silicon {
+            recommend_models_for_apple_silicon(total_memory_gb)
+        } else if total_memory_gb >= 15.0 {
+            ("whisper-large-v3-turbo-q5_0", "qwen3-4b-q4_k_m")
         } else {
-            "whisper-large-v3-turbo-q5_0"
-        };
-        let recommended_llm = if total_memory_gb >= 16.0 {
-            "qwen3-4b-q4_k_m"
-        } else {
-            "qwen3-1.7b-q4_k_m"
+            ("whisper-small-q5_1", "qwen3-1.7b-q4_k_m")
         };
         let summary_badge = if is_apple_silicon {
             format!("Apple Silicon · Metal · {:.0} GB Unified", total_memory_gb)
@@ -74,16 +117,7 @@ pub fn detect_hardware() -> HardwareInfo {
     #[cfg(target_os = "windows")]
     {
         if let Some((gpu_name, vram_gb, cuda_ver)) = detect_nvidia_gpu() {
-            let recommended_stt = if vram_gb >= 10.0 {
-                "whisper-large-v3-turbo-q8_0"
-            } else {
-                "whisper-large-v3-turbo-q5_0"
-            };
-            let recommended_llm = if vram_gb >= 8.0 {
-                "qwen3-4b-q4_k_m"
-            } else {
-                "qwen3-1.7b-q4_k_m"
-            };
+            let (recommended_stt, recommended_llm) = recommend_models_for_nvidia(vram_gb);
             let cuda_label = cuda_ver
                 .as_deref()
                 .map(|v| format!("CUDA {}", v))
@@ -214,5 +248,73 @@ fn detect_windows_gpu_fallback() -> Option<String> {
         None
     } else {
         Some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::find_catalog_entry;
+
+    #[test]
+    fn nvidia_recommendations_scale_across_vram_tiers_including_rtx_5080() {
+        // RTX 5090 (31.8 GiB)
+        let (stt, llm) = recommend_models_for_nvidia(31.8);
+        assert_eq!(stt, "qwen3-asr-1.7b-bf16");
+        assert_eq!(llm, "gemma-4-26b-a4b-it-ud-q4_k_xl");
+        assert!(find_catalog_entry(stt).is_some());
+        assert!(find_catalog_entry(llm).is_some());
+
+        // RTX 4090 (23.99 GiB)
+        let (stt, llm) = recommend_models_for_nvidia(23.99);
+        assert_eq!(stt, "qwen3-asr-1.7b-bf16");
+        assert_eq!(llm, "gemma-4-12b-it-q6_k");
+        assert!(find_catalog_entry(stt).is_some());
+        assert!(find_catalog_entry(llm).is_some());
+
+        // RTX 5080 (16303 MiB = 15.92 GiB)
+        let (stt, llm) = recommend_models_for_nvidia(16303.0 / 1024.0);
+        assert_eq!(stt, "qwen3-asr-1.7b-q8_0");
+        assert_eq!(llm, "gemma-4-12b-it-q4_k_m");
+        assert!(find_catalog_entry(stt).is_some());
+        assert!(find_catalog_entry(llm).is_some());
+
+        // RTX 5070 (11.9 GiB)
+        let (stt, llm) = recommend_models_for_nvidia(11.9);
+        assert_eq!(stt, "whisper-large-v3-turbo-fp16");
+        assert_eq!(llm, "qwen3.5-9b-q4_k_m");
+        assert!(find_catalog_entry(stt).is_some());
+        assert!(find_catalog_entry(llm).is_some());
+
+        // RTX 4060 (7.9 GiB)
+        let (stt, llm) = recommend_models_for_nvidia(7.9);
+        assert_eq!(stt, "whisper-large-v3-turbo-q8_0");
+        assert_eq!(llm, "qwen3.5-4b-q4_k_m");
+        assert!(find_catalog_entry(stt).is_some());
+        assert!(find_catalog_entry(llm).is_some());
+
+        // 6 GB GPU
+        let (stt, llm) = recommend_models_for_nvidia(6.0);
+        assert_eq!(stt, "whisper-large-v3-turbo-q5_0");
+        assert_eq!(llm, "qwen3-1.7b-q4_k_m");
+        assert!(find_catalog_entry(stt).is_some());
+        assert!(find_catalog_entry(llm).is_some());
+    }
+
+    #[test]
+    fn apple_silicon_recommendations_scale_across_unified_memory_tiers() {
+        for (ram, expected_stt, expected_llm) in [
+            (64.0, "qwen3-asr-1.7b-bf16", "gemma-4-26b-a4b-it-ud-q4_k_xl"),
+            (32.0, "qwen3-asr-1.7b-q8_0", "gemma-4-12b-it-q6_k"),
+            (24.0, "qwen3-asr-1.7b-q8_0", "gemma-4-12b-it-q4_k_m"),
+            (16.0, "whisper-large-v3-turbo-q8_0", "qwen3.5-4b-q4_k_m"),
+            (8.0, "whisper-large-v3-turbo-q5_0", "qwen3-1.7b-q4_k_m"),
+        ] {
+            let (stt, llm) = recommend_models_for_apple_silicon(ram);
+            assert_eq!(stt, expected_stt, "ram={}", ram);
+            assert_eq!(llm, expected_llm, "ram={}", ram);
+            assert!(find_catalog_entry(stt).is_some());
+            assert!(find_catalog_entry(llm).is_some());
+        }
     }
 }

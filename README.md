@@ -66,8 +66,8 @@ You can switch between three setups during onboarding or anytime in Settings:
 
 | Mode | Speech-to-Text | Cleanup | Typical latency | Local VRAM |
 | :--- | :--- | :--- | :--- | :--- |
-| **Hybrid Instant** | Local Whisper Turbo (CUDA / Metal) | OpenRouter (`gemini-2.5-flash-lite`, etc.) | ~250–350 ms | ~850 MB (0 MB LLM) |
-| **100% Local** | Local Whisper Turbo (CUDA / Metal) | Local Qwen3 (`1.7B` / `4B`) or 0-ms Rust Instant | ~100–500 ms | 0.8–3.4 GB (auto-unloads when idle) |
+| **Hybrid Instant** | Local Qwen3-ASR / Whisper (CUDA / Metal) | OpenRouter (`gemini-2.5-flash-lite`, etc.) | ~250–350 ms | ~0.8–2.6 GB (0 MB LLM) |
+| **100% Local** | Local Qwen3-ASR 1.7B / Whisper Large v3 (FP16 / Turbo) | Local Gemma 4 (`12B` / `26B-A4B`) · Qwen3.5 (`4B` / `9B`) · Qwen3 (`1.7B`–`14B`) or 0-ms Rust Instant | ~150–600 ms | 1–16+ GB (auto-unloads when idle) |
 | **Ultra-Light** | Groq Whisper Large v3 Turbo | OpenRouter | ~300–450 ms | 0 MB |
 
 On first start, Onda automatically warms up the GPU shader cache (Blackwell CUDA PTX / Apple Metal) so even your very first dictation feels snappy. If you use a local cleanup LLM, an idle watchdog unloads it automatically after a few minutes so games get your full VRAM back.

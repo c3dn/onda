@@ -218,6 +218,10 @@ function formatHotkeyLabel(hotkey: string, platform: string): string {
   return tokens.map((token) => formatHotkeyToken(token, platform)).join(" + ");
 }
 
+function formatModelSize(sizeMb: number): string {
+  return sizeMb >= 1024 ? `${(sizeMb / 1024).toFixed(1)} GB` : `${sizeMb} MB`;
+}
+
 function detectInitialProfile(config: OndaConfig): SpeedProfile {
   const stt = config.sttProvider ?? "local";
   const cleanup = config.cleanupProvider ?? (config.enableAiCleanup ? "local" : "instant");
@@ -704,7 +708,7 @@ export function OnboardingWizard({
                         <span className="onda-tag-accent">Empfohlen</span>
                       </div>
                       <p className="text-[13px] m-0 leading-relaxed max-w-[58ch]" style={{ color: "var(--ink-secondary)" }}>
-                        Lokal Whisper Turbo auf deiner GPU kombiniert mit schnellem OpenRouter KI-Cleanup.
+                        Lokale Spracherkennung (Qwen3-ASR / Whisper) auf deiner GPU kombiniert mit schnellem OpenRouter KI-Cleanup.
                       </p>
                     </div>
                   </div>
@@ -818,7 +822,7 @@ export function OnboardingWizard({
                         </span>
                       </div>
                       <p className="text-[13px] m-0 leading-relaxed max-w-[58ch]" style={{ color: "var(--ink-secondary)" }}>
-                        Lokal Whisper Turbo mit Qwen3 KI-Cleanup oder 0-ms Rust-Instant-Bereinigung. Kein einziges Wort verlässt deinen Rechner.
+                        Lokale Spracherkennung (Qwen3-ASR / Whisper) mit lokalem KI-Cleanup (Gemma 4 / Qwen3.5 / Qwen3) oder 0-ms Rust-Instant-Bereinigung. Kein einziges Wort verlässt deinen Rechner.
                       </p>
                     </div>
                   </div>
@@ -838,7 +842,7 @@ export function OnboardingWizard({
                         data-active={localCleanupMode === "local" ? "true" : "false"}
                         className="onda-segmented-btn px-3 h-7"
                       >
-                        Qwen3 KI-Cleanup
+                        Lokales KI-Cleanup
                       </button>
                       <button
                         type="button"
@@ -856,11 +860,12 @@ export function OnboardingWizard({
                         onChange={(e) => setSelectedStt(e.target.value)}
                         className="onda-input"
                         style={{ width: "auto", height: "32px", padding: "0 10px", fontSize: "12px" }}
-                        aria-label="Whisper Modell"
+                        aria-label="Spracherkennungs-Modell"
                       >
                         {sttModels.map((m) => (
                           <option key={m.id} value={m.id}>
-                            {m.name} ({m.sizeMb} MB)
+                            {m.name} ({formatModelSize(m.sizeMb)})
+                            {m.id === hardware.recommendedSttModel ? " · Empfohlen" : ""}
                           </option>
                         ))}
                       </select>
@@ -871,11 +876,12 @@ export function OnboardingWizard({
                         onChange={(e) => setSelectedLlm(e.target.value)}
                         className="onda-input"
                         style={{ width: "auto", height: "32px", padding: "0 10px", fontSize: "12px" }}
-                        aria-label="Qwen3 Modell"
+                        aria-label="Lokales KI-Modell"
                       >
                         {llmModels.map((m) => (
                           <option key={m.id} value={m.id}>
-                            {m.name} ({(m.sizeMb / 1024).toFixed(1)} GB)
+                            {m.name} ({formatModelSize(m.sizeMb)})
+                            {m.id === hardware.recommendedLlmModel ? " · Empfohlen" : ""}
                           </option>
                         ))}
                       </select>
@@ -1038,8 +1044,8 @@ export function OnboardingWizard({
                     {needsNoDownloads
                       ? "Cloud-Pipeline (Groq + OpenRouter)"
                       : needsLocalLlm
-                        ? "Lokaler Stack (Whisper + Qwen3)"
-                        : "Lokaler Whisper-Server"}
+                        ? "Lokaler Stack (STT + Lokales LLM)"
+                        : "Lokaler STT-Server"}
                   </div>
                   <div className="text-[12.5px] font-mono-num" style={{ color: "var(--ink-tertiary)" }}>
                     {needsNoDownloads

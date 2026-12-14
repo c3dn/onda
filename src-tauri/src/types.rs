@@ -236,12 +236,21 @@ pub enum ModelKind {
     Llm,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelRuntime {
+    Whisper,
+    LlamaAsr,
+    Llama,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSpec {
     pub id: String,
     pub name: String,
     pub kind: ModelKind,
+    pub runtime: ModelRuntime,
     pub tagline: String,
     pub description: String,
     pub size_mb: u64,
@@ -367,7 +376,15 @@ pub struct PillPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioLevelPayload {
+    /// Perceptually mapped, smoothed speech level in `0.0..=1.0` (kept equal to `level` for backward compatibility).
     pub rms: f32,
+    /// Primary perceptual speech level in `0.0..=1.0`.
+    pub level: f32,
+    /// Fast-attack transient/syllable peak envelope in `0.0..=1.0`.
+    pub peak: f32,
+    /// 9 normalized voice-band levels in `0.0..=1.0` (130 Hz – 3800 Hz, low to high).
+    pub bands: Vec<f32>,
+    /// 18 backward-compatible center-weighted waveform bars in `0.0..=1.0`.
     pub bars: Vec<f32>,
     pub elapsed_ms: u64,
 }

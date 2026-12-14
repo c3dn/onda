@@ -1,5 +1,6 @@
 use crate::audio::RecordedAudio;
 use crate::engine::{LLAMA_PORT, WHISPER_PORT};
+use crate::models::is_llama_asr_model;
 use crate::types::{
     default_groq_stt_model, AppTone, CleanupLevel, CleanupProvider, DictationEntry,
     DictationLanguage, DictionaryTerm, GpuBackend, OndaConfig, SnippetItem, SttProvider,
@@ -74,6 +75,43 @@ fn effective_groq_stt_model(config: &OndaConfig) -> String {
     }
 }
 
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn local_llm_provider_label(model_id: &str) -> String {
+    let lower = model_id.to_lowercase();
+    if lower.starts_with("gemma-4") {
+        "Gemma 4 Lokal".to_string()
+    } else if lower.starts_with("qwen3.5") {
+        "Qwen3.5 Lokal".to_string()
+    } else if lower.starts_with("qwen3") {
+        "Qwen3 Lokal".to_string()
+    } else {
+        "Lokal LLM".to_string()
+    }
+}
+
 pub fn stt_provider_label(config: &OndaConfig) -> String {
     match config.stt_provider {
         SttProvider::Groq => {
@@ -83,12 +121,19 @@ pub fn stt_provider_label(config: &OndaConfig) -> String {
                 "Groq Turbo".to_string()
             }
         }
-        SttProvider::Local => match config.gpu_backend {
-            GpuBackend::Cuda => "Whisper CUDA".to_string(),
-            GpuBackend::Metal => "Whisper Metal".to_string(),
-            GpuBackend::Vulkan => "Whisper Vulkan".to_string(),
-            GpuBackend::Cpu => "Whisper CPU".to_string(),
-        },
+        SttProvider::Local => {
+            let prefix = if is_llama_asr_model(&config.selected_stt_model) {
+                "Qwen3-ASR"
+            } else {
+                "Whisper"
+            };
+            match config.gpu_backend {
+                GpuBackend::Cuda => format!("{} CUDA", prefix),
+                GpuBackend::Metal => format!("{} Metal", prefix),
+                GpuBackend::Vulkan => format!("{} Vulkan", prefix),
+                GpuBackend::Cpu => format!("{} CPU", prefix),
+            }
+        }
     }
 }
 
@@ -102,15 +147,19 @@ pub async fn transcribe_wav_with_context(
 ) -> Result<(String, u64), String> {
     match config.stt_provider {
         SttProvider::Local => {
-            transcribe_local_whisper(
-                wav_bytes,
-                config,
-                dictionary,
-                tone,
-                prior_context,
-                is_streaming_chunk,
-            )
-            .await
+            if is_llama_asr_model(&config.selected_stt_model) {
+                transcribe_local_llama_asr(wav_bytes, dictionary, prior_context).await
+            } else {
+                transcribe_local_whisper(
+                    wav_bytes,
+                    config,
+                    dictionary,
+                    tone,
+                    prior_context,
+                    is_streaming_chunk,
+                )
+                .await
+            }
         }
         SttProvider::Groq => {
             transcribe_groq_whisper(wav_bytes, config, dictionary, tone, prior_context).await
@@ -318,6 +367,104 @@ async fn transcribe_local_whisper(
     Ok((cleaned, started.elapsed().as_millis() as u64))
 }
 
+fn build_llama_asr_context(dictionary: &[DictionaryTerm], prior_context: Option<&str>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+
+    if !dictionary.is_empty() {
+        let mut terms: Vec<&str> = Vec::new();
+        let mut seen_lower: Vec<String> = Vec::new();
+        let mut char_len = 0usize;
+        for item in dictionary {
+            let term = item.term.trim();
+            if term.is_empty() {
+                continue;
+            }
+            let lower = term.to_lowercase();
+            if seen_lower.iter().any(|s| s == &lower) {
+                continue;
+            }
+            let sep_len = if terms.is_empty() { 0 } else { 2 };
+            let next_len = char_len + sep_len + term.chars().count();
+            if next_len > STT_DICT_MAX_CHARS {
+                break;
+            }
+            terms.push(term);
+            seen_lower.push(lower);
+            char_len = next_len;
+        }
+        if !terms.is_empty() {
+            parts.push(terms.join(", "));
+        }
+    }
+
+    if let Some(ctx) = prior_context.map(str::trim).filter(|s| !s.is_empty()) {
+        let tail = utf8_tail_at_word_boundary(ctx, STT_CTX_MAX_CHARS);
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+    }
+
+    parts.join("\n")
+}
+
+async fn transcribe_local_llama_asr(
+    wav_bytes: Vec<u8>,
+    dictionary: &[DictionaryTerm],
+    prior_context: Option<&str>,
+) -> Result<(String, u64), String> {
+    let started = Instant::now();
+    let client = shared_http_client();
+    let b64_audio = encode_base64(&wav_bytes);
+    let context = build_llama_asr_context(dictionary, prior_context);
+
+    let payload = json!({
+        "model": "local-asr",
+        "temperature": 0.0,
+        "max_tokens": 1024,
+        "messages": [
+            { "role": "system", "content": context },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": b64_audio,
+                            "format": "wav"
+                        }
+                    }
+                ]
+            }
+        ]
+    });
+
+    let url = format!("http://127.0.0.1:{}/v1/chat/completions", WHISPER_PORT);
+    let resp = client
+        .post(&url)
+        .timeout(Duration::from_secs(60))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Qwen3-ASR Server nicht erreichbar: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Qwen3-ASR Fehler: HTTP {}", resp.status()));
+    }
+
+    let parsed: ChatResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("Ungültige Qwen3-ASR-Antwort: {}", e))?;
+
+    let raw = parsed
+        .choices
+        .first()
+        .map(|c| c.message.content.as_str())
+        .unwrap_or("");
+    let cleaned = sanitize_llama_asr_text(raw);
+    Ok((cleaned, started.elapsed().as_millis() as u64))
+}
+
 async fn transcribe_groq_whisper(
     wav_bytes: Vec<u8>,
     config: &OndaConfig,
@@ -457,7 +604,7 @@ pub async fn cleanup_transcript(
                     text,
                     ms,
                     used_ai_cleanup: true,
-                    provider_label: "Qwen3 Lokal".to_string(),
+                    provider_label: local_llm_provider_label(&config.selected_llm_model),
                     model_name: Some(config.selected_llm_model.clone()),
                 },
                 Err(_) => run_instant_cleanup(raw_text, dictionary),
@@ -508,7 +655,7 @@ pub async fn run_command_transform(
                 text,
                 ms,
                 used_ai_cleanup: true,
-                provider_label: "Qwen3 Lokal".to_string(),
+                provider_label: local_llm_provider_label(&config.selected_llm_model),
                 model_name: Some(config.selected_llm_model.clone()),
             };
         }
@@ -520,7 +667,7 @@ pub async fn run_command_transform(
                 text,
                 ms,
                 used_ai_cleanup: true,
-                provider_label: "Qwen3 Lokal".to_string(),
+                provider_label: local_llm_provider_label(&config.selected_llm_model),
                 model_name: Some(config.selected_llm_model.clone()),
             };
         }
@@ -1492,11 +1639,38 @@ fn sanitize_whisper_text(text: &str) -> String {
     s
 }
 
+fn sanitize_llama_asr_text(text: &str) -> String {
+    let mut s = strip_think_tags_only(text);
+    // If an older llama.cpp build did not separate the language tag into `reasoning_content`,
+    // Qwen3-ASR outputs `language <Lang><asr_text><transcript>`. Keep only the transcript.
+    if let Some((_, after)) = s.rsplit_once("<asr_text>") {
+        s = after.trim().to_string();
+    }
+    // Pure silence can occasionally yield a bare `language None` / `language <Name>` marker.
+    let lower = s.to_lowercase();
+    if lower == "language none"
+        || (lower.starts_with("language ") && lower.split_whitespace().count() == 2)
+    {
+        return String::new();
+    }
+    sanitize_whisper_text(&s)
+}
+
 fn strip_think_tags_only(text: &str) -> String {
     let mut s = text.trim().to_string();
+    // Qwen3 / Qwen3.5 / DeepSeek `<think>...</think>` blocks
     while let (Some(start), Some(end)) = (s.find("<think>"), s.find("</think>")) {
         if end > start {
             s.replace_range(start..end + "</think>".len(), "");
+        } else {
+            break;
+        }
+    }
+    // Gemma 4 `<|channel>thought\n...<channel|>` blocks
+    while let Some(start) = s.find("<|channel>thought") {
+        if let Some(rel_end) = s[start..].find("<channel|>") {
+            let end = start + rel_end + "<channel|>".len();
+            s.replace_range(start..end, "");
         } else {
             break;
         }
@@ -1797,5 +1971,73 @@ mod tests {
             res,
             "Wispr Flow und Wispr Flow starten in den Swarm mit Onda. Name dieser App bleibt unberührt."
         );
+    }
+
+    #[test]
+    fn encode_base64_matches_rfc4648_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn llama_asr_context_and_sanitization_handle_qwen3_asr_output() {
+        let d = dict(&["Onda", "RTX 5080", "onda"]);
+        assert_eq!(
+            build_llama_asr_context(&d, Some("Vorheriger Satz.")),
+            "Onda, RTX 5080\nVorheriger Satz."
+        );
+        assert_eq!(build_llama_asr_context(&[], None), "");
+
+        assert_eq!(
+            sanitize_llama_asr_text("language German<asr_text>Wir testen Onda auf der 5080."),
+            "Wir testen Onda auf der 5080."
+        );
+        assert_eq!(sanitize_llama_asr_text("language None"), "");
+        assert_eq!(sanitize_llama_asr_text("language German"), "");
+        assert_eq!(
+            sanitize_llama_asr_text("<think>language German</think>Hallo Welt."),
+            "Hallo Welt."
+        );
+    }
+
+    #[test]
+    fn strip_think_tags_handles_qwen_and_gemma4_channels() {
+        assert_eq!(
+            strip_think_tags_only("<think>\nkurzer gedanke\n</think>\nHallo Welt."),
+            "Hallo Welt."
+        );
+        assert_eq!(
+            strip_think_tags_only("<|channel>thought\nprüfe grammatik\n<channel|>Hallo Welt."),
+            "Hallo Welt."
+        );
+        assert_eq!(
+            strip_think_tags("<|channel>thought\n<channel|>\"Bereinigter Text.\""),
+            "Bereinigter Text."
+        );
+    }
+
+    #[test]
+    fn provider_labels_reflect_qwen3_asr_and_local_llm_families() {
+        let mut cfg = OndaConfig::default();
+        cfg.stt_provider = SttProvider::Local;
+        cfg.gpu_backend = GpuBackend::Cuda;
+        cfg.selected_stt_model = "qwen3-asr-1.7b-q8_0".to_string();
+        assert_eq!(stt_provider_label(&cfg), "Qwen3-ASR CUDA");
+
+        cfg.selected_stt_model = "whisper-large-v3-fp16".to_string();
+        assert_eq!(stt_provider_label(&cfg), "Whisper CUDA");
+
+        assert_eq!(
+            local_llm_provider_label("gemma-4-12b-it-q4_k_m"),
+            "Gemma 4 Lokal"
+        );
+        assert_eq!(
+            local_llm_provider_label("qwen3.5-9b-q6_k"),
+            "Qwen3.5 Lokal"
+        );
+        assert_eq!(local_llm_provider_label("qwen3-14b-q4_k_m"), "Qwen3 Lokal");
     }
 }

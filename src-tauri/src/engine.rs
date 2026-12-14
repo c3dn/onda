@@ -1,4 +1,7 @@
-use crate::models::{download_file_with_progress, model_path};
+use crate::models::{
+    companion_model_path, download_file_with_progress, is_llama_asr_model, model_path,
+};
+use crate::pipeline::encode_base64;
 use crate::types::{
     CleanupProvider, DownloadProgress, EngineStatus, GpuBackend, OndaConfig, SttProvider,
 };
@@ -142,12 +145,20 @@ impl EngineManager {
         find_in_path(exe_name)
     }
 
+    pub fn find_stt_binary(&self, app: &AppHandle, stt_model_id: &str) -> Option<PathBuf> {
+        if is_llama_asr_model(stt_model_id) {
+            self.find_llama_binary(app)
+        } else {
+            self.find_whisper_binary(app)
+        }
+    }
+
     pub fn status(&self, app: &AppHandle, config: &OndaConfig) -> EngineStatus {
         let whisper_running = is_child_alive(&self.whisper_child);
         let llama_running = is_child_alive(&self.llama_child);
 
         EngineStatus {
-            whisper_installed: self.find_whisper_binary(app).is_some(),
+            whisper_installed: self.find_stt_binary(app, &config.selected_stt_model).is_some(),
             whisper_running,
             whisper_model: self.active_whisper_model.lock().unwrap().clone(),
             llama_installed: self.find_llama_binary(app).is_some(),
@@ -203,9 +214,37 @@ impl EngineManager {
         *self.last_error.lock().unwrap() = None;
         self.touch_activity();
 
-        // 1. Start Whisper server ONLY when local STT is active; otherwise stop to free VRAM
+        // 1. Start local STT server ONLY when local STT is active; otherwise stop to free VRAM
         if config.stt_provider == SttProvider::Local {
-            if let (Some(bin), Some(m_path)) = (
+            if is_llama_asr_model(&config.selected_stt_model) {
+                let bin_opt = self.find_llama_binary(app);
+                let model_opt = model_path(&self.data_dir, &config.selected_stt_model);
+                let mmproj_opt = companion_model_path(&self.data_dir, &config.selected_stt_model);
+
+                if let (Some(m_path), Some(mmproj_path)) = (model_opt, mmproj_opt) {
+                    if m_path.is_file() && mmproj_path.is_file() {
+                        if let Some(bin) = bin_opt {
+                            let needs_restart = !is_child_alive(&self.whisper_child)
+                                || self.active_whisper_model.lock().unwrap().as_deref()
+                                    != Some(&config.selected_stt_model);
+
+                            if needs_restart {
+                                self.stop_whisper();
+                                self.spawn_llama_asr(&bin, &m_path, &mmproj_path, config)?;
+                                wait_for_health(WHISPER_PORT, Duration::from_secs(60)).await?;
+                                warmup_llama_asr(app).await;
+                                *self.active_whisper_model.lock().unwrap() =
+                                    Some(config.selected_stt_model.clone());
+                            }
+                        } else {
+                            *self.last_error.lock().unwrap() = Some(
+                                "llama-server Engine fehlt für Qwen3-ASR. Bitte Modell neu herunterladen oder Einrichtung ausführen."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            } else if let (Some(bin), Some(m_path)) = (
                 self.find_whisper_binary(app),
                 model_path(&self.data_dir, &config.selected_stt_model),
             ) {
@@ -227,7 +266,7 @@ impl EngineManager {
 
                         self.stop_whisper();
                         self.spawn_whisper(&bin, &m_path, config)?;
-                        wait_for_health(WHISPER_PORT, Duration::from_secs(20)).await?;
+                        wait_for_health(WHISPER_PORT, Duration::from_secs(45)).await?;
                         warmup_whisper(app).await;
                         *self.active_whisper_model.lock().unwrap() =
                             Some(config.selected_stt_model.clone());
@@ -252,7 +291,7 @@ impl EngineManager {
                     if needs_restart {
                         self.stop_llama();
                         self.spawn_llama(&bin, &m_path, config)?;
-                        wait_for_health(LLAMA_PORT, Duration::from_secs(30)).await?;
+                        wait_for_health(LLAMA_PORT, Duration::from_secs(60)).await?;
                         warmup_llama().await;
                         *self.active_llama_model.lock().unwrap() =
                             Some(config.selected_llm_model.clone());
@@ -311,6 +350,59 @@ impl EngineManager {
         Ok(())
     }
 
+    fn spawn_llama_asr(
+        &self,
+        bin: &Path,
+        model: &Path,
+        mmproj: &Path,
+        config: &OndaConfig,
+    ) -> Result<(), String> {
+        let mut cmd = Command::new(bin);
+        let ngl = match config.gpu_backend {
+            GpuBackend::Cpu => "0",
+            _ => "99",
+        };
+        cmd.arg("--model")
+            .arg(model)
+            .arg("--mmproj")
+            .arg(mmproj)
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(WHISPER_PORT.to_string())
+            .arg("-ngl")
+            .arg(ngl)
+            .arg("-c")
+            .arg("4096")
+            .arg("-b")
+            .arg("1024")
+            .arg("--jinja")
+            .arg("--flash-attn")
+            .arg("auto")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        if config.gpu_backend == GpuBackend::Cpu {
+            cmd.arg("--no-mmproj-offload");
+        }
+
+        if let Some(parent) = bin.parent() {
+            cmd.current_dir(parent);
+            configure_macos_dyld_env(&mut cmd, parent);
+        }
+
+        ensure_unix_executable(bin);
+
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Qwen3-ASR Server konnte nicht gestartet werden: {}", e))?;
+        *self.whisper_child.lock().unwrap() = Some(child);
+        Ok(())
+    }
+
     fn spawn_llama(&self, bin: &Path, model: &Path, config: &OndaConfig) -> Result<(), String> {
         let mut cmd = Command::new(bin);
         let ngl = match config.gpu_backend {
@@ -326,9 +418,10 @@ impl EngineManager {
             .arg("-ngl")
             .arg(ngl)
             .arg("-c")
-            .arg("2048")
+            .arg("4096")
             .arg("-b")
-            .arg("512")
+            .arg("1024")
+            .arg("--jinja")
             .arg("--flash-attn")
             .arg("auto")
             .arg("--reasoning-budget")
@@ -647,25 +740,27 @@ async fn install_llama_engine(
         download_file_with_progress(
             app,
             "engine-llama",
-            "Qwen3 Cleanup Engine (Metal)",
+            "Lokale KI-Engine (Metal)",
             &asset.browser_download_url,
             &archive_path,
         )
         .await?;
-        emit_extracting(app, "engine-llama", "Entpacke Cleanup Engine…");
+        emit_extracting(app, "engine-llama", "Entpacke lokale KI-Engine…");
         extract_archive(&archive_path, dest_dir)?;
         let _ = std::fs::remove_file(&archive_path);
         if let Some(bin) = find_file_recursive(dest_dir, "llama-server") {
             ensure_unix_executable(&bin);
         }
-        emit_done(app, "engine-llama", "Cleanup Engine bereit");
+        emit_done(app, "engine-llama", "Lokale KI-Engine bereit");
         Ok(())
     }
 
     #[cfg(target_os = "windows")]
     {
         let prefer_cuda_13 = cuda_version
-            .map(|v| v.starts_with("13."))
+            .and_then(|v| v.split('.').next())
+            .and_then(|major| major.parse::<u32>().ok())
+            .map(|major| major >= 13)
             .unwrap_or(false);
 
         let (main_patterns, cudart_patterns): (Vec<&str>, Vec<&str>) = match backend {
@@ -674,10 +769,15 @@ async fn install_llama_engine(
                     (
                         vec![
                             "bin-win-cuda-13.5-x64.zip",
+                            "bin-win-cuda-13",
                             "bin-win-cuda-12.4-x64.zip",
                             "bin-win-vulkan-x64.zip",
                         ],
-                        vec!["cudart-llama-bin-win-cuda-13.5-x64.zip", "cudart-llama-bin-win-cuda-12.4-x64.zip"],
+                        vec![
+                            "cudart-llama-bin-win-cuda-13.5-x64.zip",
+                            "cudart-llama-bin-win-cuda-13",
+                            "cudart-llama-bin-win-cuda-12.4-x64.zip",
+                        ],
                     )
                 } else {
                     (
@@ -699,18 +799,24 @@ async fn install_llama_engine(
         download_file_with_progress(
             app,
             "engine-llama",
-            "Qwen3 Cleanup Engine",
+            "Lokale KI-Engine (llama.cpp)",
             &main_asset.browser_download_url,
             &main_archive,
         )
         .await?;
-        emit_extracting(app, "engine-llama", "Entpacke Cleanup Engine…");
+        emit_extracting(app, "engine-llama", "Entpacke lokale KI-Engine…");
         extract_archive(&main_archive, dest_dir)?;
         let _ = std::fs::remove_file(&main_archive);
 
         if !cudart_patterns.is_empty() && main_asset.name.contains("cuda") {
-            let matching_rt = if main_asset.name.contains("13.5") {
-                find_matching_asset(&assets, &["cudart-llama-bin-win-cuda-13.5-x64.zip"])
+            let matching_rt = if main_asset.name.contains("cuda-13") {
+                find_matching_asset(
+                    &assets,
+                    &[
+                        "cudart-llama-bin-win-cuda-13.5-x64.zip",
+                        "cudart-llama-bin-win-cuda-13",
+                    ],
+                )
             } else {
                 find_matching_asset(&assets, &cudart_patterns)
             };
@@ -732,7 +838,7 @@ async fn install_llama_engine(
             }
         }
 
-        emit_done(app, "engine-llama", "Cleanup Engine bereit");
+        emit_done(app, "engine-llama", "Lokale KI-Engine bereit");
         Ok(())
     }
 
@@ -956,12 +1062,7 @@ fn emit_done(app: &AppHandle, id: &str, label: &str) {
     );
 }
 
-/// Runs a tiny 0.4s silent inference immediately after starting `whisper-server`
-/// so one-time GPU shader/PTX JIT compilation (e.g. NVIDIA Blackwell sm_120 or Apple Metal)
-/// finishes during setup instead of slowing down the user's very first dictation.
-async fn warmup_whisper(app: &AppHandle) {
-    emit_extracting(app, "engine-warmup", "GPU-Shader werden aufgewärmt…");
-
+fn silent_warmup_wav() -> Vec<u8> {
     let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
     let spec = hound::WavSpec {
         channels: 1,
@@ -975,7 +1076,16 @@ async fn warmup_whisper(app: &AppHandle) {
         }
         let _ = writer.finalize();
     }
-    let wav_bytes = cursor.into_inner();
+    cursor.into_inner()
+}
+
+/// Runs a tiny 0.4s silent inference immediately after starting `whisper-server`
+/// so one-time GPU shader/PTX JIT compilation (e.g. NVIDIA Blackwell sm_120 or Apple Metal)
+/// finishes during setup instead of slowing down the user's very first dictation.
+async fn warmup_whisper(app: &AppHandle) {
+    emit_extracting(app, "engine-warmup", "GPU-Shader werden aufgewärmt…");
+
+    let wav_bytes = silent_warmup_wav();
     if wav_bytes.is_empty() {
         return;
     }
@@ -1005,15 +1115,64 @@ async fn warmup_whisper(app: &AppHandle) {
     emit_done(app, "engine-warmup", "GPU aufgewärmt & bereit");
 }
 
+/// Warms up `llama-server` running a multimodal ASR model (e.g. Qwen3-ASR) on `WHISPER_PORT`.
+async fn warmup_llama_asr(app: &AppHandle) {
+    emit_extracting(app, "engine-warmup", "Qwen3-ASR GPU-Shader werden aufgewärmt…");
+
+    let wav_bytes = silent_warmup_wav();
+    if wav_bytes.is_empty() {
+        return;
+    }
+
+    let b64 = encode_base64(&wav_bytes);
+    let payload = serde_json::json!({
+        "model": "local-asr",
+        "temperature": 0.0,
+        "max_tokens": 4,
+        "messages": [
+            { "role": "system", "content": "" },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": b64,
+                            "format": "wav"
+                        }
+                    }
+                ]
+            }
+        ]
+    });
+
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+    {
+        let _ = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                WHISPER_PORT
+            ))
+            .json(&payload)
+            .send()
+            .await;
+    }
+
+    emit_done(app, "engine-warmup", "GPU aufgewärmt & bereit");
+}
+
 async fn warmup_llama() {
     let payload = serde_json::json!({
         "model": "local-cleanup",
         "temperature": 0.0,
         "max_tokens": 1,
+        "chat_template_kwargs": { "enable_thinking": false },
         "messages": [{ "role": "user", "content": "ok" }]
     });
     if let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(30))
         .build()
     {
         let _ = client

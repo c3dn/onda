@@ -3,7 +3,9 @@ use crate::context::{detect_active_app, resolve_app_tone};
 use crate::engine::EngineManager;
 use crate::hardware::detect_hardware;
 use crate::hotkey::HotkeyManager;
-use crate::models::{delete_model, download_model, list_models};
+use crate::models::{
+    delete_model, download_model, find_catalog_entry, is_llama_asr_model, list_models,
+};
 use crate::paste::{capture_selected_text, copy_text_to_clipboard, paste_into_active_app};
 use crate::pipeline::{
     apply_snippets, build_entry, cleanup_transcript, join_streaming_segments,
@@ -13,8 +15,8 @@ use crate::sound::{play_cue, SoundCue};
 use crate::store::AppStore;
 use crate::types::{
     AppTone, CleanupLevel, CleanupProvider, DictationEntry, DictionaryTerm, EngineStatus,
-    HardwareInfo, ModelSpec, OndaConfig, PillMode, PillPayload, PillStatus, SnippetItem,
-    SttProvider,
+    HardwareInfo, ModelRuntime, ModelSpec, OndaConfig, PillMode, PillPayload, PillStatus,
+    SnippetItem, SttProvider,
 };
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -708,8 +710,26 @@ pub async fn download_model_by_id(
     state: State<'_, Arc<AppState>>,
     model_id: String,
 ) -> Result<Vec<ModelSpec>, String> {
+    let cfg = state.store.get_config();
+    if let Some(entry) = find_catalog_entry(&model_id) {
+        let need_whisper = entry.runtime == ModelRuntime::Whisper;
+        let need_llama = matches!(entry.runtime, ModelRuntime::Llama | ModelRuntime::LlamaAsr);
+        let hw = detect_hardware();
+        state
+            .engine
+            .install_needed_engines(
+                &app,
+                cfg.gpu_backend,
+                hw.cuda_version.as_deref(),
+                need_whisper,
+                need_llama,
+            )
+            .await?;
+    }
     download_model(&app, state.store.data_dir(), &model_id).await?;
     let cfg = state.store.get_config();
+    let status = state.engine.status(&app, &cfg);
+    let _ = app.emit("onda://engine-status", status);
     Ok(list_models(state.store.data_dir(), &cfg))
 }
 
@@ -751,17 +771,20 @@ pub async fn run_all_in_one_setup(
     let need_local_stt = cfg.stt_provider == SttProvider::Local;
     let need_local_llm =
         cfg.cleanup_provider == CleanupProvider::Local && cfg.enable_ai_cleanup && llm_model_id.is_some();
+    let stt_uses_llama = is_llama_asr_model(&stt_model_id);
+    let need_whisper_bin = need_local_stt && !stt_uses_llama;
+    let need_llama_bin = need_local_llm || (need_local_stt && stt_uses_llama);
 
     // 1. Install only needed local engines (skip heavy downloads for Groq / OpenRouter / Instant)
-    if need_local_stt || need_local_llm {
+    if need_whisper_bin || need_llama_bin {
         state
             .engine
             .install_needed_engines(
                 &app,
                 cfg.gpu_backend,
                 hw.cuda_version.as_deref(),
-                need_local_stt,
-                need_local_llm,
+                need_whisper_bin,
+                need_llama_bin,
             )
             .await?;
     }

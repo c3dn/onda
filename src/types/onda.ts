@@ -3,6 +3,7 @@ export type CleanupLevel = "raw" | "light" | "polished";
 export type HotkeyMode = "smart" | "pushToTalk" | "toggle";
 export type DictationLanguage = "de-en" | "auto" | "de" | "en";
 export type ModelKind = "stt" | "llm";
+export type ModelRuntime = "whisper" | "llama-asr" | "llama";
 export type SttProvider = "local" | "groq";
 export type CleanupProvider = "local" | "openrouter" | "instant";
 export type AppTone = "default" | "casual" | "professional" | "technical";
@@ -75,6 +76,7 @@ export interface ModelSpec {
   id: string;
   name: string;
   kind: ModelKind;
+  runtime: ModelRuntime;
   tagline: string;
   description: string;
   sizeMb: number;
@@ -160,6 +162,9 @@ export interface PillPayload {
 
 export interface AudioLevelPayload {
   rms: number;
+  level?: number;
+  peak?: number;
+  bands?: number[];
   bars: number[];
   elapsedMs: number;
 }
