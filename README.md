@@ -5,95 +5,106 @@
 <h1 align="center">Onda</h1>
 
 <p align="center">
-  <strong>Onda line</strong> — immer <em>on</em>, komplett <em>allein</em>.<br />
-  Fast, local-first voice dictation for Windows and macOS.<br />
-  Hold a key, speak naturally, let go. Clean text lands right where your cursor is.
+  Voice dictation and meeting notes for Windows and macOS.<br />
+  Runs on your own GPU, through OpenRouter, or a mix of both.
 </p>
 
 <p align="center">
-  <a href="https://github.com/c3dn/onda/releases/latest"><strong>Download</strong></a>
+  <a href="https://github.com/c3dn/onda/releases/latest">Download</a>
   &nbsp;&middot;&nbsp;
-  <a href="#how-it-works">How it works</a>
+  <a href="#dictation">Dictation</a>
   &nbsp;&middot;&nbsp;
-  <a href="#speed-modes">Speed modes</a>
+  <a href="#meeting-notes">Meeting notes</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#models">Models</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#privacy">Privacy</a>
   &nbsp;&middot;&nbsp;
   <a href="#building-from-source">Build from source</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/c3dn/onda/releases/latest"><img src="https://img.shields.io/github/v/release/c3dn/onda?style=flat-square&color=E8A458&labelColor=121215" alt="Latest release" /></a>
-  <a href="https://github.com/c3dn/onda/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/c3dn/onda/ci.yml?style=flat-square&label=build&labelColor=121215" alt="CI status" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/c3dn/onda?style=flat-square&color=5AC890&labelColor=121215" alt="MIT License" /></a>
+  <img src="docs/screenshots/dictations.png" alt="List of past dictations, grouped by day" width="860" />
 </p>
 
-<br />
+Hold a key, speak, let go. Onda transcribes what you said, removes filler words and false starts, and pastes the text into the app you are using. It can also record a whole meeting and write a summary with decisions and next steps.
+
+The app's interface is currently in German. Dictation works in many languages, see [Models](#models).
+
+## Dictation
+
+- **Hold or tap.** Hold the key while you speak, or double-tap it to talk hands-free. You can record any shortcut you like, including single modifier keys and mouse buttons 4 and 5.
+- **Cleanup.** Choose between verbatim, light and polished. Self-corrections are resolved: "on Tuesday, no wait, Wednesday" becomes "on Wednesday". The original transcript is kept, and you can switch back to it at any time.
+- **Commands.** Select text in any app, hold the command key and say what should happen, for example "shorter" or "translate to English".
+- **Dictionary and snippets.** Teach Onda names and technical terms, and expand spoken shortcuts into longer text.
+- **Writing style per app.** Set a different tone for your mail client, chat or editor.
+- **The bar.** A small strip at the edge of the screen shows whether Onda is listening. Click it to start, drag it to move it. If a paste fails, the text is still there to copy, and you can undo a cancelled recording.
 
 <p align="center">
-  <img src="docs/screenshots/home.png" alt="Onda Home — Flow Stream" width="860" />
+  <img src="docs/screenshots/bar.png" alt="The dictation bar: resting, recording hands-free, working, command mode, cancelled, done" width="860" />
 </p>
 
-## Why Onda
+## Meeting notes
 
-I really like how tools like Wispr Flow feel: hold one shortcut in Slack, VS Code, or a browser, talk normally in German or English (including mixed Denglisch), and get clean, punctuated text without filler words or self-corrections. I didn't want a monthly subscription or mandatory cloud audio recording just to type with my voice, especially when my Windows PC has an RTX GPU and my MacBook has Apple Silicon sitting right there.
+Onda records your microphone and the sound your computer plays as two separate tracks, so it works with any call app and needs no bot in the call. The transcript appears while people are still talking. When you stop, you get:
 
-So I built Onda in Rust and Tauri. The installer is ~2 MB, audio capture and shortcuts run natively, and you decide whether everything stays 100% offline on your GPU or pairs local Whisper with a fast cleanup API like OpenRouter so your GPU VRAM stays free while gaming or on battery.
+- a short summary and the main points by topic
+- decisions, next steps with owner and due date, and open questions
+- the full transcript with timestamps, split into you and everyone else
 
-<br />
+You can add your own notes during the meeting, ask questions about it afterwards, and copy everything as Markdown. If the app is closed or crashes during a meeting, the recording stays on disk and can be finished later.
+
+On macOS, only the microphone is recorded for now. Tell people before you record them. In many countries you need their consent.
 
 <p align="center">
-  <img src="docs/screenshots/pill.png" alt="Onda Floating Pill states" width="860" />
+  <img src="docs/screenshots/meeting.png" alt="Meeting summary with next steps and decisions" width="860" />
 </p>
 
-## How it works
+## Models
 
-- **Hold to talk, double-tap for hands-free — on any key you want.** Record any shortcut you like (Right Ctrl, Ctrl + Win, Ctrl + Space, even Mouse 4/5 side buttons). Hold to dictate a quick message and release to paste, or double-tap to lock hands-free mode for longer notes.
-- **Command Mode.** Highlight text in any app, hold your Command hotkey, and say *"make this shorter"*, *"translate to English"*, or *"turn into bullet points"*. Onda rewrites your selection in place.
-- **App-aware tone & Whisper Mode.** Adapts style automatically to where you're typing (VS Code/Cursor → technical, Slack/Discord → casual, Outlook/Mail → professional), and boosts quiet late-night speech with soft auto-gain when Whisper Mode is on.
-- **Subtle sound cues & seamless frameless window.** Soft synthesized acoustic tones confirm start, hands-free lock, and paste without stealing focus, wrapped in an integrated obsidian window chrome with built-in automatic update checks.
-- **Chunked streaming.** On longer dictations, Onda splits audio at natural pauses and transcribes in the background while you're still talking, so there is barely any wait once you let go.
-- **Zero-focus floating pill.** A tiny always-on-top capsule at the bottom of your screen shows a live waveform while listening without stealing focus from your editor or game, then restores your previous clipboard after pasting.
-- **Undo AI edit, dictionary & snippets.** Every dictation keeps both the raw transcript and the cleaned version so you can revert with one click. Custom terms (names, tools, jargon) are passed directly into Whisper and the cleanup prompt, and spoken triggers expand into full text snippets.
+Speech recognition and cleanup are configured separately, so you can combine local and hosted models.
 
-<br />
+| | Speech recognition | Cleanup and summaries |
+| :-- | :-- | :-- |
+| **Local** | Cohere Transcribe 2, Qwen3-ASR, Whisper | Qwen3.5, Gemma 4, Qwen3 |
+| **OpenRouter** | Voxtral Mini 3.1, Voxtral Small 3.1 | Mistral 5 Nano, Mistral 5 Flash and others |
+| **Other** | Groq (Whisper) | Your own Claude Code or Codex login, or simple rules without a model |
 
-<p align="center">
-  <img src="docs/screenshots/sandbox.png" alt="Onda Onboarding Live Sandbox" width="860" />
-</p>
+Onda looks at your graphics card and suggests models that fit. Local models are downloaded from within the app. Text models are unloaded after a few idle minutes to free up video memory.
 
-## Speed modes
+Results from our own small test with 60 German sentences from the FLEURS dataset and 12 synthetic sentences that mix German and English. Lower is better.
 
-You can switch between three setups during onboarding or anytime in Settings:
+| Model | Word error rate, German | Word error rate, mixed | Video memory | Languages |
+| :-- | --: | --: | --: | --: |
+| Voxtral Mini 3.1 (OpenRouter) | 3.1 % | 5.5 % | none | 54 |
+| Cohere Transcribe 2 (Q8) | 3.4 % | 6.8 % | 3.0 GB | 14 |
+| Qwen3-ASR 1.7B (Q8) | 4.4 % | 6.1 % | about 4.5 GB | 30 |
+| Cohere Transcribe 2 Nano (Q8) | 4.5 % | 8.6 % | 1.2 GB | 14 |
+| Whisper Large v3 Turbo (Q8) | 4.6 % | 11.0 % | about 3 GB | 99 |
+| Whisper Large v3 (Q5) | 5.3 % | 9.8 % | about 3.5 GB | 99 |
 
-| Mode | Speech-to-Text | Cleanup | Typical latency | Local VRAM |
-| :--- | :--- | :--- | :--- | :--- |
-| **Hybrid Instant** | Local Qwen3-ASR / Whisper (CUDA / Metal) | OpenRouter (`gemini-2.5-flash-lite`, etc.) | ~250–350 ms | ~0.8–2.6 GB (0 MB LLM) |
-| **100% Local** | Local Qwen3-ASR 1.7B / Whisper Large v3 (FP16 / Turbo) | Local Gemma 4 (`12B` / `26B-A4B`) · Qwen3.5 (`4B` / `9B`) · Qwen3 (`1.7B`–`14B`) or 0-ms Rust Instant | ~150–600 ms | 1–16+ GB (auto-unloads when idle) |
-| **Ultra-Light** | Groq Whisper Large v3 Turbo | OpenRouter | ~300–450 ms | 0 MB |
+With so few sentences, differences of a few tenths of a percent mean little.
 
-On first start, Onda automatically warms up the GPU shader cache (Blackwell CUDA PTX / Apple Metal) so even your very first dictation feels snappy. If you use a local cleanup LLM, an idle watchdog unloads it automatically after a few minutes so games get your full VRAM back.
+Using a Claude or ChatGPT subscription goes through the command line tool you are already signed in to. It is off by default. Check the terms of your plan before you rely on it.
 
-<br />
+## Privacy
 
-<p align="center">
-  <img src="docs/screenshots/models.png" alt="Onda Local Models and Engine manager" width="860" />
-</p>
+- With local models, neither audio nor text leaves your computer.
+- With OpenRouter or Groq, the audio or text is sent to that service. For OpenRouter, Onda only allows providers that do not store or train on your data, unless you turn this off.
+- With a Claude or ChatGPT login, the text is sent to Anthropic or OpenAI.
+- History, meetings and API keys are stored on your computer. API keys are saved unencrypted in Onda's settings file.
+- There is no telemetry and no account. The app contacts GitHub to check for updates, and GitHub and Hugging Face to download engines and models.
 
-## Install
+## Installation
 
-Grab the installer from the [latest release](https://github.com/c3dn/onda/releases/latest):
+Download the installer from the [latest release](https://github.com/c3dn/onda/releases/latest).
 
-- **Windows (x64):** `Onda_*_x64-setup.exe` — detects NVIDIA CUDA / Vulkan on first launch and downloads the matching `whisper-server` + runtime DLLs automatically. No Python, no Ollama, no terminal steps.
-- **macOS (Apple Silicon):** `Onda_*_aarch64.dmg` — ships with native Apple Metal `whisper-server` and `llama-server` already bundled inside the app. On first open, right-click → **Open** (builds aren't notarized yet) and grant Microphone + Accessibility access so auto-paste works.
-
-Onda also includes a built-in online updater that checks GitHub Releases and installs new versions right from Settings.
-
-<p align="center">
-  <img src="docs/screenshots/onboarding.png" alt="Onda Onboarding Hardware Detection" width="860" />
-</p>
+- **Windows 10 and 11 (x64):** run `Onda_*_x64-setup.exe`. If you choose local models, Onda downloads the matching engine for NVIDIA (CUDA) or other graphics cards (Vulkan) during setup.
+- **macOS 13 or later (Apple Silicon):** open `Onda_*_aarch64.dmg`. The builds are not notarized, so right-click the app and choose *Open* the first time. Onda needs access to the microphone, and to Accessibility so that it can paste text.
 
 ## Building from source
 
-You'll need **Node.js 22+**, **Rust (stable)**, and your OS build tools (Visual Studio C++ Build Tools on Windows, Xcode Command Line Tools on macOS).
+You need Node.js 22 or later, stable Rust, and the build tools of your platform (Visual Studio C++ Build Tools or Xcode Command Line Tools).
 
 ```bash
 git clone https://github.com/c3dn/onda.git
@@ -102,11 +113,11 @@ npm install
 npm run tauri:dev
 ```
 
-To build a release installer locally:
+`npm run tauri:build` creates an installer. `cargo test --lib` in `src-tauri` runs the tests.
 
-```bash
-npm run tauri:build
-```
+Development builds use their own data folder and ports, so they do not interfere with an installed copy. `ONDA_DATA_DIR` sets a different folder. `ONDA_FAKE_MIC` and `ONDA_FAKE_SYSTEM` play a WAV file instead of recording.
+
+Onda is built with [Tauri](https://tauri.app), React, [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 ## License
 
