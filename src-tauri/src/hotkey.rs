@@ -15,6 +15,7 @@ use tauri_plugin_global_shortcut::Shortcut;
 pub enum HotkeyKind {
     Dictation,
     Command,
+    PasteLast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,120 +332,87 @@ pub fn to_tauri_shortcut_string(canonical: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
-#[derive(Default, Clone)]
-struct WindowsBindings {
-    dictation: Option<ParsedHotkey>,
-    command: Option<ParsedHotkey>,
-}
-
+type Bindings = Vec<(HotkeyKind, ParsedHotkey)>;
 #[cfg(not(target_os = "windows"))]
-#[derive(Default, Clone)]
-struct NonWindowsBindings {
-    dictation: Option<Shortcut>,
-    command: Option<Shortcut>,
+type Bindings = Vec<(HotkeyKind, Shortcut)>;
+
+/// The configured hotkeys in order of importance. A later one that repeats an earlier one is
+/// dropped, and so is an unreadable one unless it is the dictation key itself.
+fn configured_hotkeys(config: &OndaConfig) -> Vec<(HotkeyKind, &str)> {
+    let mut out: Vec<(HotkeyKind, &str)> = vec![(HotkeyKind::Dictation, config.hotkey.trim())];
+    if config.command_mode_enabled {
+        out.push((HotkeyKind::Command, config.command_hotkey.trim()));
+    }
+    out.push((HotkeyKind::PasteLast, config.paste_last_hotkey.trim()));
+    out.retain(|(_, key)| !key.is_empty());
+    out
 }
 
 pub struct HotkeyManager {
-    #[cfg(target_os = "windows")]
-    bindings: Arc<Mutex<WindowsBindings>>,
-    #[cfg(not(target_os = "windows"))]
-    bindings: Arc<Mutex<NonWindowsBindings>>,
+    bindings: Arc<Mutex<Bindings>>,
     #[cfg(target_os = "windows")]
     paused: Arc<AtomicBool>,
+    /// While set, Esc cancels the recording.
+    #[cfg(target_os = "windows")]
+    recording: Arc<AtomicBool>,
 }
 
 impl HotkeyManager {
-    pub fn new(paused: Arc<AtomicBool>) -> Self {
+    pub fn new(paused: Arc<AtomicBool>, recording: Arc<AtomicBool>) -> Self {
         #[cfg(not(target_os = "windows"))]
-        let _ = paused;
+        let _ = (paused, recording);
 
         Self {
-            bindings: Arc::new(Mutex::new(Default::default())),
+            bindings: Arc::new(Mutex::new(Vec::new())),
             #[cfg(target_os = "windows")]
             paused,
+            #[cfg(target_os = "windows")]
+            recording,
         }
     }
 
     pub fn update_bindings(&self, app: &AppHandle, config: &OndaConfig) -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        {
-            // Never double-register hotkeys in tauri-plugin-global-shortcut on Windows;
-            // our native Win32 GetAsyncKeyState listener handles every key cleanly.
-            let _ = app.global_shortcut().unregister_all();
+        let global = app.global_shortcut();
+        let _ = global.unregister_all();
+        let mut next: Bindings = Vec::new();
 
-            let dictation = if config.hotkey.trim().is_empty() {
-                None
-            } else {
-                Some(parse_hotkey_vks(&config.hotkey).ok_or_else(|| {
-                    format!("Ungültiger Diktat-Hotkey: '{}'", config.hotkey)
-                })?)
-            };
+        for (kind, key) in configured_hotkeys(config) {
+            #[cfg(target_os = "windows")]
+            let parsed = parse_hotkey_vks(key).ok_or_else(|| format!("Ungültiger Hotkey: „{key}“"));
+            #[cfg(not(target_os = "windows"))]
+            let parsed = Shortcut::from_str(&to_tauri_shortcut_string(key))
+                .map_err(|e| format!("Ungültiger Hotkey „{key}“: {e}"));
 
-            let command = if config.command_mode_enabled && !config.command_hotkey.trim().is_empty()
-            {
-                let parsed = parse_hotkey_vks(&config.command_hotkey).ok_or_else(|| {
-                    format!("Ungültiger Command-Hotkey: '{}'", config.command_hotkey)
-                })?;
-                if dictation.as_ref() == Some(&parsed) {
-                    None
-                } else {
-                    Some(parsed)
+            let parsed = match parsed {
+                Ok(p) => p,
+                Err(e) if kind == HotkeyKind::PasteLast => {
+                    eprintln!("[onda-hotkey] {e}");
+                    continue;
                 }
-            } else {
-                None
+                Err(e) => return Err(e),
             };
-
-            let mut guard = self.bindings.lock().unwrap();
-            guard.dictation = dictation;
-            guard.command = command;
-            Ok(())
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let gs = app.global_shortcut();
-            let _ = gs.unregister_all();
-
-            let mut next = NonWindowsBindings::default();
-
-            if !config.hotkey.trim().is_empty() {
-                let mapped = to_tauri_shortcut_string(&config.hotkey);
-                let shortcut = Shortcut::from_str(&mapped).map_err(|e| {
-                    format!("Hotkey '{}' konnte nicht geparst werden: {}", mapped, e)
-                })?;
-                gs.register(shortcut).map_err(|e| {
-                    format!("Hotkey '{}' konnte nicht registriert werden: {}", mapped, e)
-                })?;
-                next.dictation = Some(shortcut);
+            if next.iter().any(|(_, p)| *p == parsed) {
+                continue;
             }
-
-            if config.command_mode_enabled && !config.command_hotkey.trim().is_empty() {
-                let mapped = to_tauri_shortcut_string(&config.command_hotkey);
-                if let Ok(cmd_shortcut) = Shortcut::from_str(&mapped) {
-                    if next.dictation != Some(cmd_shortcut) {
-                        // Best-effort registration for command hotkey so dictation never breaks
-                        if gs.register(cmd_shortcut).is_ok() {
-                            next.command = Some(cmd_shortcut);
-                        }
-                    }
+            // On Windows the native listener below handles every key; registering them a second
+            // time would fire twice.
+            #[cfg(not(target_os = "windows"))]
+            if let Err(e) = global.register(parsed) {
+                if kind == HotkeyKind::Dictation {
+                    return Err(format!("Hotkey „{key}“ ist schon vergeben: {e}"));
                 }
+                continue;
             }
-
-            *self.bindings.lock().unwrap() = next;
-            Ok(())
+            next.push((kind, parsed));
         }
+        *self.bindings.lock().unwrap() = next;
+        Ok(())
     }
 
     #[cfg(not(target_os = "windows"))]
     pub fn resolve_shortcut(&self, shortcut: &Shortcut) -> Option<HotkeyKind> {
         let guard = self.bindings.lock().unwrap();
-        if guard.dictation.as_ref() == Some(shortcut) {
-            Some(HotkeyKind::Dictation)
-        } else if guard.command.as_ref() == Some(shortcut) {
-            Some(HotkeyKind::Command)
-        } else {
-            None
-        }
+        guard.iter().find(|(_, s)| s == shortcut).map(|(k, _)| *k)
     }
 
     #[cfg(target_os = "windows")]
@@ -454,11 +422,12 @@ impl HotkeyManager {
     {
         let bindings = self.bindings.clone();
         let paused = self.paused.clone();
+        let recording = self.recording.clone();
 
         std::thread::Builder::new()
             .name("onda-hotkey".into())
             .spawn(move || {
-                win32_poll_loop(bindings, paused, on_event);
+                win32_poll_loop(bindings, paused, recording, on_event);
             })
             .expect("Failed to spawn Windows hotkey listener thread");
     }
@@ -585,23 +554,35 @@ fn is_hotkey_strictly_matched(hotkey: &ParsedHotkey) -> bool {
     true
 }
 
+/// True when a "Ctrl+Alt" hotkey is only down because AltGr is: Windows reports AltGr as left Ctrl
+/// plus right Alt.
+#[cfg(target_os = "windows")]
+fn may_be_altgr(hotkey: &ParsedHotkey) -> bool {
+    let wants_ctrl_and_alt =
+        hotkey_contains_vk(hotkey, VK_LCONTROL) && hotkey_contains_vk(hotkey, VK_LMENU);
+    wants_ctrl_and_alt && is_vk_down(VK_RMENU) && !is_vk_down(VK_LMENU) && !is_vk_down(VK_RCONTROL)
+}
+
 #[cfg(target_os = "windows")]
 fn win32_poll_loop<F>(
-    bindings: Arc<Mutex<WindowsBindings>>,
+    bindings: Arc<Mutex<Bindings>>,
     paused: Arc<AtomicBool>,
+    recording: Arc<AtomicBool>,
     on_event: F,
 ) where
     F: Fn(HotkeyKind, HotkeyEdge) + Send + 'static,
 {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+    // Long enough to type @, € or a bracket with AltGr without switching on the microphone.
+    const ALTGR_HOLD: Duration = Duration::from_millis(220);
 
     let mut active: Option<HotkeyKind> = None;
     let mut wait_clear = false;
+    let mut altgr_since: Option<Instant> = None;
+    let mut escape_was_down = false;
 
     loop {
         std::thread::sleep(Duration::from_millis(12));
-
-        let current = bindings.lock().unwrap().clone();
 
         if paused.load(Ordering::Relaxed) {
             active = None;
@@ -609,118 +590,84 @@ fn win32_poll_loop<F>(
             continue;
         }
 
-        let dict_match = current
-            .dictation
-            .as_ref()
-            .map(is_hotkey_strictly_matched)
-            .unwrap_or(false);
-        let cmd_match = current
-            .command
-            .as_ref()
-            .map(is_hotkey_strictly_matched)
-            .unwrap_or(false);
+        // Esc cancels a recording that runs without a held key.
+        let escape_down = is_vk_down(VK_ESCAPE);
+        if escape_down && !escape_was_down && active.is_none() && recording.load(Ordering::Relaxed) {
+            on_event(HotkeyKind::Dictation, HotkeyEdge::Cancelled);
+        }
+        escape_was_down = escape_down;
+
+        let current = bindings.lock().unwrap().clone();
 
         if wait_clear {
-            let dict_raw = current
-                .dictation
-                .as_ref()
-                .map(all_groups_down)
-                .unwrap_or(false);
-            let cmd_raw = current
-                .command
-                .as_ref()
-                .map(all_groups_down)
-                .unwrap_or(false);
-            if !dict_raw && !cmd_raw {
-                wait_clear = false;
+            wait_clear = current.iter().any(|(_, hk)| all_groups_down(hk));
+            continue;
+        }
+
+        if let Some(kind) = active {
+            let Some((_, hk)) = current.iter().find(|(k, _)| *k == kind) else {
+                active = None;
+                continue;
+            };
+            // If a modifier-only hotkey (like ControlRight or Control+Super) is held and the user
+            // presses an unrelated key (e.g. Ctrl+C or Ctrl+Win+Left), cancel cleanly and wait for
+            // release.
+            if hk.is_modifier_only
+                && (has_unrelated_non_modifier_down(hk) || has_disallowed_extra_modifier(hk))
+            {
+                active = None;
+                wait_clear = true;
+                on_event(kind, HotkeyEdge::Cancelled);
+            } else if !all_groups_down(hk) {
+                active = None;
+                // Releasing one key of a chord can leave another hotkey's keys down. Wait until
+                // they are up as well, so that one does not fire by accident.
+                wait_clear = current
+                    .iter()
+                    .any(|(k, other)| *k != kind && all_groups_down(other));
+                on_event(kind, HotkeyEdge::Released);
             }
             continue;
         }
 
-        match active {
-            Some(kind) => {
-                let bound = match kind {
-                    HotkeyKind::Dictation => current.dictation.as_ref(),
-                    HotkeyKind::Command => current.command.as_ref(),
-                };
-
-                let Some(hk) = bound else {
-                    active = None;
-                    continue;
-                };
-
-                // If a modifier-only hotkey (like ControlRight or Control+Super) is held
-                // and the user presses an unrelated key (e.g. Ctrl+C or Ctrl+Win+Left),
-                // cancel cleanly and wait for release.
-                if hk.is_modifier_only
-                    && (has_unrelated_non_modifier_down(hk) || has_disallowed_extra_modifier(hk))
-                {
-                    active = None;
-                    wait_clear = true;
-                    on_event(kind, HotkeyEdge::Cancelled);
-                    continue;
-                }
-
-                if !all_groups_down(hk) {
-                    active = None;
-                    // If releasing a modifier from a multi-modifier chord (e.g. Shift from
-                    // Control+Shift+Space) momentarily leaves another binding down, latch
-                    // until all keys clear so we never spuriously fire the other hotkey.
-                    let other_raw_down = match kind {
-                        HotkeyKind::Dictation => current
-                            .command
-                            .as_ref()
-                            .map(all_groups_down)
-                            .unwrap_or(false),
-                        HotkeyKind::Command => current
-                            .dictation
-                            .as_ref()
-                            .map(all_groups_down)
-                            .unwrap_or(false),
-                    };
-                    if other_raw_down {
-                        wait_clear = true;
-                    }
-                    on_event(kind, HotkeyEdge::Released);
-                }
-            }
-            None => {
-                // Prefer the binding with more key tokens when evaluating priority
-                let chosen = match (dict_match, cmd_match) {
-                    (true, true) => {
-                        let d_len = current
-                            .dictation
-                            .as_ref()
-                            .map(|h| h.vk_groups.len())
-                            .unwrap_or(0);
-                        let c_len = current
-                            .command
-                            .as_ref()
-                            .map(|h| h.vk_groups.len())
-                            .unwrap_or(0);
-                        if c_len > d_len {
-                            Some(HotkeyKind::Command)
-                        } else {
-                            Some(HotkeyKind::Dictation)
-                        }
-                    }
-                    (true, false) => Some(HotkeyKind::Dictation),
-                    (false, true) => Some(HotkeyKind::Command),
-                    (false, false) => None,
-                };
-
-                if let Some(kind) = chosen {
-                    active = Some(kind);
-                    on_event(kind, HotkeyEdge::Pressed);
-                }
-            }
+        // The hotkey with the most keys wins, the more important one on a tie.
+        let chosen = current
+            .iter()
+            .filter(|(_, hk)| is_hotkey_strictly_matched(hk))
+            .rev()
+            .max_by_key(|(_, hk)| hk.vk_groups.len());
+        let Some((kind, hk)) = chosen else {
+            altgr_since = None;
+            continue;
+        };
+        if may_be_altgr(hk) && altgr_since.get_or_insert_with(Instant::now).elapsed() < ALTGR_HOLD {
+            continue;
         }
+        altgr_since = None;
+        active = Some(*kind);
+        on_event(*kind, HotkeyEdge::Pressed);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkeys_are_listed_by_importance_and_empty_ones_are_left_out() {
+        let mut cfg = OndaConfig::default();
+        let kinds = |c: &OndaConfig| -> Vec<HotkeyKind> {
+            configured_hotkeys(c).into_iter().map(|(k, _)| k).collect()
+        };
+        assert_eq!(
+            kinds(&cfg),
+            [HotkeyKind::Dictation, HotkeyKind::Command, HotkeyKind::PasteLast]
+        );
+        cfg.command_mode_enabled = false;
+        cfg.paste_last_hotkey = " ".into();
+        assert_eq!(kinds(&cfg), [HotkeyKind::Dictation]);
+        assert!(parse_hotkey_vks(&OndaConfig::default().paste_last_hotkey).is_some());
+    }
 
     #[test]
     fn parses_single_modifiers_and_mouse_buttons() {

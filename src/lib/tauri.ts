@@ -7,8 +7,13 @@ import type {
   DownloadProgress,
   EngineStatus,
   HardwareInfo,
+  Meeting,
+  MeetingInfo,
+  MeetingLevels,
   ModelSpec,
   OndaConfig,
+  PillAction,
+  PillHotRect,
   PillPayload,
   SnippetItem,
   UpdateInfo,
@@ -22,8 +27,8 @@ export const ondaApi = {
   getConfig: () => invoke<OndaConfig>("get_config"),
   updateConfig: (config: OndaConfig) => invoke<OndaConfig>("update_config", { config }),
   testProviderConnection: (
-    provider: "openrouter" | "groq",
-    apiKey: string,
+    provider: "openrouter" | "groq" | "claude" | "codex",
+    apiKey: string | null,
     model?: string,
   ): Promise<string> =>
     invoke<string>("test_provider_connection", {
@@ -43,7 +48,13 @@ export const ondaApi = {
   stopMicTest: () => invoke<void>("stop_mic_test"),
   startDictation: () => invoke<void>("start_dictation"),
   stopDictation: () => invoke<DictationEntry | null>("stop_dictation"),
+  toggleDictation: () => invoke<void>("toggle_dictation"),
   cancelDictation: () => invoke<void>("cancel_dictation"),
+  getPillState: () => invoke<PillPayload | null>("get_pill_state"),
+  setPillHotRect: (rect: PillHotRect) => invoke<void>("set_pill_hot_rect", { rect }),
+  dragPill: (phase: "start" | "move" | "end" | "reset") => invoke<void>("drag_pill", { phase }),
+  runPillAction: (action: PillAction) => invoke<void>("run_pill_action", { action }),
+  dismissPill: () => invoke<void>("dismiss_pill"),
   setSandboxMode: (active: boolean) => invoke<void>("set_sandbox_mode", { active }),
   pauseHotkeys: (paused: boolean) => invoke<void>("pause_hotkeys", { paused }),
   getHistory: () => invoke<DictationEntry[]>("get_history"),
@@ -62,6 +73,24 @@ export const ondaApi = {
   addSnippet: (trigger: string, replacement: string) =>
     invoke<SnippetItem>("add_snippet", { trigger, replacement }),
   deleteSnippet: (id: string) => invoke<void>("delete_snippet", { id }),
+  startMeeting: () => invoke<Meeting>("start_meeting"),
+  stopMeeting: () => invoke<void>("stop_meeting"),
+  activeMeeting: () => invoke<string | null>("active_meeting"),
+  listMeetings: () => invoke<MeetingInfo[]>("list_meetings"),
+  getMeeting: (id: string) => invoke<Meeting>("get_meeting", { id }),
+  renameMeeting: (id: string, title: string) => invoke<Meeting>("rename_meeting", { id, title }),
+  setMeetingNotes: (id: string, notes: string) =>
+    invoke<void>("set_meeting_notes", { id, notes }),
+  setMeetingStepDone: (id: string, index: number, done: boolean) =>
+    invoke<Meeting>("set_meeting_step_done", { id, index, done }),
+  summarizeMeeting: (id: string) => invoke<void>("summarize_meeting", { id }),
+  transcribeMeetingAgain: (id: string) => invoke<void>("transcribe_meeting_again", { id }),
+  askMeeting: (id: string, question: string) =>
+    invoke<Meeting>("ask_meeting", { id, question }),
+  copyMeeting: (id: string, withTranscript: boolean) =>
+    invoke<void>("copy_meeting", { id, withTranscript }),
+  deleteMeeting: (id: string) => invoke<void>("delete_meeting", { id }),
+  deleteMeetingAudio: (id: string) => invoke<Meeting>("delete_meeting_audio", { id }),
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
   installOnlineUpdate: (downloadUrl: string, assetName: string) =>
     invoke<void>("install_online_update", { downloadUrl, assetName }),
@@ -74,6 +103,14 @@ export const ondaApi = {
     listen<DictationEntry>("onda://dictation-complete", (e) => cb(e.payload)),
   onPillState: (cb: (p: PillPayload) => void): Promise<UnlistenFn> =>
     listen<PillPayload>("onda://pill-state", (e) => cb(e.payload)),
+  onPillHover: (cb: (hovered: boolean) => void): Promise<UnlistenFn> =>
+    listen<boolean>("onda://pill-hover", (e) => cb(e.payload)),
+  onConfigChanged: (cb: (cfg: OndaConfig) => void): Promise<UnlistenFn> =>
+    listen<OndaConfig>("onda://config-changed", (e) => cb(e.payload)),
+  onMeeting: (cb: (m: Meeting) => void): Promise<UnlistenFn> =>
+    listen<Meeting>("onda://meeting", (e) => cb(e.payload)),
+  onMeetingLevel: (cb: (l: MeetingLevels) => void): Promise<UnlistenFn> =>
+    listen<MeetingLevels>("onda://meeting-level", (e) => cb(e.payload)),
   onAudioLevel: (cb: (a: AudioLevelPayload) => void): Promise<UnlistenFn> =>
     listen<AudioLevelPayload>("onda://audio-level", (e) => cb(e.payload)),
 };

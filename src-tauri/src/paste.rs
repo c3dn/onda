@@ -111,124 +111,185 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         .map_err(|e| format!("Konnte Text nicht kopieren: {}", e))
 }
 
-/// Captures currently highlighted text in the active application for Command Mode:
-/// saves the current clipboard text, writes a unique sentinel, simulates `Ctrl+C` (Windows/Linux)
-/// or `Cmd+C` (macOS), waits 80 ms, reads the clipboard back, and restores the previous clipboard.
-/// Returns `(Some(selected_text), previous_clipboard)` if a selection was copied, or
-/// `(None, previous_clipboard)` if nothing was selected.
-pub fn capture_selected_text() -> (Option<String>, Option<String>) {
-    if !check_accessibility_permission() {
-        return (None, None);
-    }
-
-    let Ok(mut clipboard) = Clipboard::new() else {
-        return (None, None);
-    };
-
-    let previous_clipboard = clipboard.get_text().ok();
-    let sentinel = format!("__ONDA_CMD_SEL_{}__", Uuid::new_v4());
-
-    if clipboard.set_text(sentinel.clone()).is_err() {
-        return (None, previous_clipboard);
-    }
-
-    if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
-        // Release stray modifiers that might linger from the command hotkey
-        let _ = enigo.key(Key::Shift, Direction::Release);
-        let _ = enigo.key(Key::Alt, Direction::Release);
-
-        #[cfg(target_os = "macos")]
-        {
-            let _ = enigo.key(Key::Control, Direction::Release);
-            let _ = enigo.key(Key::Meta, Direction::Press);
-            let _ = enigo.key(Key::Unicode('c'), Direction::Click);
-            let _ = enigo.key(Key::Meta, Direction::Release);
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = enigo.key(Key::Meta, Direction::Release);
-            let _ = enigo.key(Key::Control, Direction::Press);
-            let _ = enigo.key(Key::Unicode('c'), Direction::Click);
-            let _ = enigo.key(Key::Control, Direction::Release);
-        }
-    }
-
-    std::thread::sleep(Duration::from_millis(80));
-
-    let after = clipboard.get_text().ok();
-
-    let selected = after.filter(|t| t != &sentinel && !t.trim().is_empty());
-
-    // Always restore previous clipboard (or clear sentinel if clipboard was previously empty)
-    if let Some(ref prev) = previous_clipboard {
-        let _ = clipboard.set_text(prev.clone());
-    } else {
-        let _ = clipboard.clear();
-    }
-
-    (selected, previous_clipboard)
+/// What was on the clipboard before Onda borrowed it.
+enum Saved {
+    Text(String),
+    Image(arboard::ImageData<'static>),
+    /// Empty, or a format that cannot be read back (files, for example).
+    Nothing,
 }
 
+impl Saved {
+    fn take(clipboard: &mut Clipboard) -> Self {
+        if let Ok(text) = clipboard.get_text() {
+            return Self::Text(text);
+        }
+        match clipboard.get_image() {
+            Ok(image) => Self::Image(image.to_owned_img()),
+            Err(_) => Self::Nothing,
+        }
+    }
+
+    /// Puts the old content back, unless something else was copied since `ours` was written.
+    fn restore(self, clipboard: &mut Clipboard, ours: &str) {
+        if clipboard.get_text().ok().as_deref() != Some(ours) {
+            return;
+        }
+        let _ = match self {
+            Self::Text(text) => clipboard.set_text(text),
+            Self::Image(image) => clipboard.set_image(image),
+            Self::Nothing => Ok(()),
+        };
+    }
+}
+
+/// Opens the clipboard, waiting briefly when another program is holding it.
+fn open_clipboard() -> Result<Clipboard, String> {
+    retry(Clipboard::new).map_err(|e| format!("Zwischenablage nicht verfügbar: {e}"))
+}
+
+fn retry<T, E>(mut action: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    for _ in 0..8 {
+        if let Ok(v) = action() {
+            return Ok(v);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    action()
+}
+
+/// Waits until the user has let go of Ctrl, Alt, Shift and Win.
+///
+/// A dictation can be finished before the hotkey is fully released. Ctrl+V sent at that moment
+/// arrives as Ctrl+Alt+V, and nothing is pasted.
+#[cfg(target_os = "windows")]
+fn wait_for_released_modifiers() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    const MODIFIERS: [i32; 5] = [0x10, 0x11, 0x12, 0x5B, 0x5C];
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(1500) {
+        let held = MODIFIERS
+            .iter()
+            .any(|&vk| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 });
+        if !held {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    // Still held: let go on the user's behalf, or the shortcut would mean something else.
+    if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
+        for key in [Key::Shift, Key::Alt, Key::Control, Key::Meta] {
+            let _ = enigo.key(key, Direction::Release);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_for_released_modifiers() {}
+
+/// Presses the platform's shortcut for copy or paste.
+fn press_shortcut(letter: char) -> Result<(), String> {
+    let fail = |e: enigo::InputError| format!("Tastendruck fehlgeschlagen: {e}");
+    let mut enigo = Enigo::new(&Settings::default())
+        .map_err(|e| format!("Tastatur-Simulation fehlgeschlagen: {e}"))?;
+    // On Windows `wait_for_released_modifiers` has taken care of this; there, a lone Alt key-up
+    // would open the menu of some programs.
+    if !cfg!(target_os = "windows") {
+        for key in [Key::Shift, Key::Alt] {
+            let _ = enigo.key(key, Direction::Release);
+        }
+    }
+    let main = if cfg!(target_os = "macos") {
+        let _ = enigo.key(Key::Control, Direction::Release);
+        Key::Meta
+    } else {
+        Key::Control
+    };
+    // Virtual key codes on Windows: a letter typed as Unicode does not trigger shortcuts on every
+    // keyboard layout.
+    #[cfg(target_os = "windows")]
+    let letter = Key::Other(letter.to_ascii_uppercase() as u32);
+    #[cfg(not(target_os = "windows"))]
+    let letter = Key::Unicode(letter);
+
+    enigo.key(main, Direction::Press).map_err(fail)?;
+    let result = enigo.key(letter, Direction::Click).map_err(fail);
+    enigo.key(main, Direction::Release).map_err(fail)?;
+    result
+}
+
+/// Copies the text that is selected in the active application, for the command mode. The clipboard
+/// is left as it was.
+pub fn capture_selected_text() -> Option<String> {
+    if !check_accessibility_permission() {
+        return None;
+    }
+    let mut clipboard = open_clipboard().ok()?;
+    let saved = Saved::take(&mut clipboard);
+    let sentinel = format!("__ONDA_CMD_SEL_{}__", Uuid::new_v4());
+    retry(|| clipboard.set_text(sentinel.clone())).ok()?;
+
+    wait_for_released_modifiers();
+    let pressed = press_shortcut('c').is_ok();
+
+    // Slow programs need a while to answer, fast ones should not have to wait.
+    let mut selected = None;
+    let started = std::time::Instant::now();
+    while pressed && started.elapsed() < Duration::from_millis(400) {
+        std::thread::sleep(Duration::from_millis(15));
+        match clipboard.get_text() {
+            Ok(text) if text != sentinel => {
+                selected = Some(text);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let current = selected.clone().unwrap_or(sentinel);
+    match saved {
+        Saved::Nothing => {
+            let _ = clipboard.clear();
+        }
+        saved => saved.restore(&mut clipboard, &current),
+    }
+    selected.filter(|t| !t.trim().is_empty())
+}
+
+/// Pastes `text` into the active application. On failure the text stays on the clipboard, so the
+/// user can still paste it by hand.
 pub fn paste_into_active_app(text: &str, restore_clipboard: bool) -> Result<(), String> {
-    let mut clipboard =
-        Clipboard::new().map_err(|e| format!("Zwischenablage nicht verfügbar: {}", e))?;
+    let mut clipboard = open_clipboard()?;
+    let saved = restore_clipboard.then(|| Saved::take(&mut clipboard));
+    retry(|| clipboard.set_text(text.to_string()))
+        .map_err(|e| format!("Zwischenablage konnte nicht gesetzt werden: {e}"))?;
 
     #[cfg(target_os = "macos")]
     if !macos_ax::is_trusted() {
-        // Keep the dictated text safely on the clipboard so the user can still Cmd+V manually,
-        // and trigger the native macOS Accessibility dialog once so they can grant permission.
-        clipboard
-            .set_text(text.to_string())
-            .map_err(|e| format!("Zwischenablage konnte nicht gesetzt werden: {}", e))?;
         macos_ax::prompt_once_if_untrusted();
         return Err(
-            "macOS Bedienhilfen-Berechtigung fehlt — Text wurde in die Zwischenablage kopiert (⌘V). Bitte Onda unter Systemeinstellungen → Datenschutz & Sicherheit → Bedienhilfen aktivieren."
+            "Onda darf noch nicht einfügen. Der Text liegt in der Zwischenablage (⌘V). Erlaube Onda unter Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen."
                 .to_string(),
         );
     }
 
-    let previous_text = if restore_clipboard {
-        clipboard.get_text().ok()
-    } else {
-        None
-    };
-
-    clipboard
-        .set_text(text.to_string())
-        .map_err(|e| format!("Zwischenablage konnte nicht gesetzt werden: {}", e))?;
-
+    wait_for_released_modifiers();
     // Brief pause so the OS clipboard settles before simulating paste
-    std::thread::sleep(Duration::from_millis(45));
+    std::thread::sleep(Duration::from_millis(30));
+    press_shortcut('v')?;
 
-    let mut enigo =
-        Enigo::new(&Settings::default()).map_err(|e| format!("Tastatur-Simulation fehlgeschlagen: {}", e))?;
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = enigo.key(Key::Shift, Direction::Release);
-        let _ = enigo.key(Key::Alt, Direction::Release);
-        let _ = enigo.key(Key::Control, Direction::Release);
-        let _ = enigo.key(Key::Meta, Direction::Press);
-        let _ = enigo.key(Key::Unicode('v'), Direction::Click);
-        let _ = enigo.key(Key::Meta, Direction::Release);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = enigo.key(Key::Control, Direction::Press);
-        let _ = enigo.key(Key::Unicode('v'), Direction::Click);
-        let _ = enigo.key(Key::Control, Direction::Release);
-    }
-
-    if let Some(prev) = previous_text {
+    if let Some(saved) = saved {
+        let ours = text.to_string();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(320));
-            if let Ok(mut cb) = Clipboard::new() {
-                let _ = cb.set_text(prev);
+            // Programs read the clipboard some time after Ctrl+V. Restoring too early would make a
+            // busy one paste the old content.
+            std::thread::sleep(Duration::from_millis(700));
+            if let Ok(mut cb) = open_clipboard() {
+                saved.restore(&mut cb, &ours);
             }
         });
     }
-
     Ok(())
 }

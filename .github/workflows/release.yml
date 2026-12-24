@@ -106,7 +106,19 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "Onda v__VERSION__"
-          releaseBody: "All-in-One Installers for Windows (Gaming PC · CUDA/Vulkan) and macOS (Apple Silicon · Metal)."
+          releaseBody: |
+            Onda can now record meetings and write a summary, and it supports new speech recognition models.
+
+            - Meetings: records your microphone and the computer's sound, transcribes live, and writes a summary with decisions and next steps. You can ask questions about a meeting afterwards. On macOS only the microphone is recorded for now.
+            - Speech recognition: Voxtral 3.1 through OpenRouter (54 languages) and Cohere Transcribe 2 on your own computer (14 languages).
+            - Cleanup: new instructions and models. If the model drops too much, Onda uses the plain transcript.
+            - Dictation bar: hands-free dictation by double tap or click, undo after cancelling, and retry after an error.
+            - New interface for the main window, the settings and the setup.
+            - Your Claude Code or Codex login can be used for cleanup and summaries. This is off by default.
+
+            Your settings, history and models are kept. To use the new models, choose them under Einstellungen > Sprache und KI.
+
+            Windows: Onda_*_x64-setup.exe. macOS 13 or later on Apple Silicon: Onda_*_aarch64.dmg.
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

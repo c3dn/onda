@@ -1,5 +1,5 @@
 use crate::hardware::detect_hardware;
-use crate::types::{DictationEntry, DictionaryTerm, OndaConfig, SnippetItem};
+use crate::types::{CleanupProvider, DictationEntry, DictionaryTerm, OndaConfig, SnippetItem};
 use chrono::Utc;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -19,7 +19,7 @@ impl AppStore {
 
         let config_path = data_dir.join("config.json");
         let config: OndaConfig = if config_path.exists() {
-            read_json(&config_path).unwrap_or_else(Self::default_config_for_hw)
+            read_config(&config_path).unwrap_or_else(Self::default_config_for_hw)
         } else {
             let cfg = Self::default_config_for_hw();
             let _ = write_json(&config_path, &cfg);
@@ -92,8 +92,26 @@ impl AppStore {
     }
 
     pub fn save_config(&self, cfg: OndaConfig) -> Result<(), String> {
-        *self.config.write().unwrap() = cfg.clone();
-        write_json(&self.data_dir.join("config.json"), &cfg)
+        let mut guard = self.config.write().unwrap();
+        *guard = cfg;
+        write_json(&self.data_dir.join("config.json"), &*guard)
+    }
+
+    /// Changes single settings without overwriting what somebody else saved in the meantime.
+    pub fn edit_config(&self, change: impl FnOnce(&mut OndaConfig)) -> Result<OndaConfig, String> {
+        let mut guard = self.config.write().unwrap();
+        change(&mut guard);
+        write_json(&self.data_dir.join("config.json"), &*guard)?;
+        Ok(guard.clone())
+    }
+
+    /// The text of the newest real dictation.
+    pub fn last_dictation(&self) -> Option<String> {
+        let guard = self.history.read().unwrap();
+        guard
+            .iter()
+            .find(|e| !e.is_sandbox && !e.applied_text.trim().is_empty())
+            .map(|e| e.applied_text.clone())
     }
 
     pub fn get_history(&self) -> Vec<DictationEntry> {
@@ -187,14 +205,52 @@ impl AppStore {
     }
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+fn read_config(path: &Path) -> Option<OndaConfig> {
+    let mut config: OndaConfig = read_json(path)?;
+    // Up to 0.2.8 OpenRouter was used without restrictions. Someone who already relies on it must
+    // not lose their model through the update; everyone else starts with the private setting.
+    let is_old = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .is_some_and(|v| v.get("openrouterPrivate").is_none());
+    if is_old && config.cleanup_provider == CleanupProvider::Openrouter {
+        config.openrouter_private = false;
+    }
+    Some(config)
 }
 
-fn write_json<T: serde::Serialize>(path: &Path, val: &T) -> Result<(), String> {
+/// Reads a JSON file. A file that exists but cannot be read is set aside instead of being
+/// overwritten with defaults, so a damaged history or configuration can still be rescued.
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str(&raw) {
+        Ok(value) => Some(value),
+        Err(e) => {
+            let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+            let kept = path.with_extension(format!("damaged-{stamp}.json"));
+            eprintln!("[onda-store] {} is not readable ({e})", path.display());
+            let _ = std::fs::copy(path, kept);
+            None
+        }
+    }
+}
+
+/// Writes a JSON file completely or not at all: a crash or power cut in between leaves the old
+/// version in place.
+pub fn write_json<T: serde::Serialize>(path: &Path, val: &T) -> Result<(), String> {
+    use std::io::Write;
     let serialized = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
-    std::fs::write(path, serialized).map_err(|e| e.to_string())
+    let tmp = path.with_extension("json.tmp");
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    result.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{} lässt sich nicht speichern: {e}", path.display())
+    })
 }
 
 #[cfg(test)]
@@ -310,5 +366,44 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&fresh_dir);
+    }
+
+    #[test]
+    fn damaged_files_are_kept_and_writes_are_complete() {
+        let dir = std::env::temp_dir().join(format!("onda-store-damaged-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("history.json"), "[{\"id\": \"abgeschn").unwrap();
+
+        let store = AppStore::load(dir.clone());
+        assert!(store.get_history().is_empty());
+        let names = |needle: &str| {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter(|n| n.contains(needle))
+                .count()
+        };
+        assert_eq!(names("history.damaged-"), 1);
+
+        store.edit_config(|c| c.sound_feedback = false).unwrap();
+        assert_eq!(names(".tmp"), 0);
+        assert!(!AppStore::load(dir.clone()).get_config().sound_feedback);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_openrouter_users_keep_their_model_after_the_update() {
+        let dir = std::env::temp_dir().join(format!("onda-store-private-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |provider: &str| {
+            let mut v = serde_json::to_value(OndaConfig::default()).unwrap();
+            v.as_object_mut().unwrap().remove("openrouterPrivate");
+            v["cleanupProvider"] = provider.into();
+            std::fs::write(dir.join("config.json"), v.to_string()).unwrap();
+            AppStore::load(dir.clone()).get_config().openrouter_private
+        };
+        assert!(!load("openrouter"));
+        assert!(load("local"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

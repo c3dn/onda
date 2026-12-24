@@ -1,5 +1,6 @@
 use crate::models::{
-    companion_model_path, download_file_with_progress, is_llama_asr_model, model_path,
+    asr_family, companion_model_path, download_file_with_progress, find_catalog_entry,
+    is_installed, is_llama_asr_model, model_path, AsrFamily,
 };
 use crate::pipeline::encode_base64;
 use crate::types::{
@@ -18,8 +19,15 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-pub const WHISPER_PORT: u16 = 48120;
-pub const LLAMA_PORT: u16 = 48121;
+// Debug builds use their own ports, so developing never talks to the installed app's servers.
+pub const WHISPER_PORT: u16 = if cfg!(debug_assertions) { 48220 } else { 48120 };
+pub const LLAMA_PORT: u16 = if cfg!(debug_assertions) { 48221 } else { 48121 };
+
+/// The llama.cpp release Onda was tested with. Newer ones appear several times a day, so the
+/// newest one is only used when this one is gone.
+const LLAMA_TESTED_TAG: &str = "b13669";
+/// First builds with Cohere Transcribe 2 (llama.cpp pull request 34034, 2026-12-11).
+const LLAMA_MIN_BUILD_COHERE: u32 = 13350;
 
 static HEALTH_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static GITHUB_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -38,13 +46,29 @@ fn health_client() -> &'static reqwest::Client {
 fn github_client() -> &'static reqwest::Client {
     GITHUB_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .user_agent("Onda/0.2.0")
+            .user_agent(concat!("Onda/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(4)
             .tcp_nodelay(true)
             .build()
             .expect("Failed to create GitHub reqwest client")
     })
+}
+
+/// Port of the second text model process that summarizes meetings.
+const SIDE_PORT: u16 = LLAMA_PORT + 2;
+
+/// A text model for one long job. It ends when this is dropped.
+pub struct SideServer {
+    child: Child,
+    pub port: u16,
+}
+
+impl Drop for SideServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 pub struct EngineManager {
@@ -55,6 +79,11 @@ pub struct EngineManager {
     active_llama_model: Mutex<Option<String>>,
     last_error: Mutex<Option<String>>,
     last_activity: Mutex<Instant>,
+    /// Only one start sequence per server at a time, otherwise two of them fight for the same port.
+    starting_stt: tokio::sync::Mutex<()>,
+    starting_llm: tokio::sync::Mutex<()>,
+    /// Build number of the installed llama-server, keyed by path and modification time.
+    llama_build: Mutex<Option<(PathBuf, std::time::SystemTime, u32)>>,
 }
 
 impl EngineManager {
@@ -67,6 +96,9 @@ impl EngineManager {
             active_llama_model: Mutex::new(None),
             last_error: Mutex::new(None),
             last_activity: Mutex::new(Instant::now()),
+            starting_stt: tokio::sync::Mutex::new(()),
+            starting_llm: tokio::sync::Mutex::new(()),
+            llama_build: Mutex::new(None),
         }
     }
 
@@ -76,10 +108,6 @@ impl EngineManager {
 
     pub fn idle_duration(&self) -> Duration {
         self.last_activity.lock().unwrap().elapsed()
-    }
-
-    pub fn is_whisper_running(&self) -> bool {
-        is_child_alive(&self.whisper_child)
     }
 
     pub fn is_llama_running(&self) -> bool {
@@ -171,6 +199,40 @@ impl EngineManager {
         }
     }
 
+    /// Build number of a llama-server binary, or 0 if it does not tell.
+    fn llama_build_of(&self, bin: &Path) -> u32 {
+        let Ok(modified) = std::fs::metadata(bin).and_then(|m| m.modified()) else {
+            return 0;
+        };
+        if let Some((path, time, build)) = self.llama_build.lock().unwrap().as_ref() {
+            if path == bin && *time == modified {
+                return *build;
+            }
+        }
+        let mut cmd = Command::new(bin);
+        cmd.arg("--version").stdin(Stdio::null());
+        if let Some(parent) = bin.parent() {
+            cmd.current_dir(parent);
+            configure_macos_dyld_env(&mut cmd, parent);
+        }
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let build = cmd
+            .output()
+            .map(|o| {
+                let text = [o.stdout, o.stderr].concat();
+                parse_llama_build(&String::from_utf8_lossy(&text))
+            })
+            .unwrap_or(0);
+        *self.llama_build.lock().unwrap() = Some((bin.to_path_buf(), modified, build));
+        build
+    }
+
+    fn llama_too_old_for(&self, bin: &Path, stt_model_id: &str) -> bool {
+        asr_family(stt_model_id) == AsrFamily::Cohere
+            && self.llama_build_of(bin) < LLAMA_MIN_BUILD_COHERE
+    }
+
     pub async fn install_needed_engines(
         &self,
         app: &AppHandle,
@@ -178,6 +240,7 @@ impl EngineManager {
         cuda_version: Option<&str>,
         need_whisper: bool,
         need_llama: bool,
+        for_stt_model: Option<&str>,
     ) -> Result<(), String> {
         // Install Whisper engine if needed and missing
         if need_whisper {
@@ -198,14 +261,58 @@ impl EngineManager {
             }
         }
 
-        // Install Llama engine if needed and missing
-        if need_llama && self.find_llama_binary(app).is_none() {
-            install_llama_engine(app, &self.llama_dir(), backend, cuda_version).await?;
+        if need_llama {
+            match self.find_llama_binary(app) {
+                None => {
+                    install_llama_engine(app, &self.llama_dir(), backend, cuda_version).await?;
+                }
+                Some(bin) if for_stt_model.is_some_and(|m| self.llama_too_old_for(&bin, m)) => {
+                    self.replace_llama_engine(app, backend, cuda_version).await?;
+                }
+                Some(_) => {}
+            }
         }
 
         Ok(())
     }
 
+    /// Installs a current llama.cpp next to the old one and swaps them once it is complete, so a
+    /// failed download leaves the working engine alone.
+    async fn replace_llama_engine(
+        &self,
+        app: &AppHandle,
+        backend: GpuBackend,
+        cuda_version: Option<&str>,
+    ) -> Result<(), String> {
+        let _stt = self.starting_stt.lock().await;
+        let _llm = self.starting_llm.lock().await;
+        let target = self.llama_dir();
+        let fresh = self.engines_dir().join("llama-new");
+        let old = self.engines_dir().join("llama-old");
+        let _ = std::fs::remove_dir_all(&fresh);
+        let _ = std::fs::remove_dir_all(&old);
+        if let Err(e) = install_llama_engine(app, &fresh, backend, cuda_version).await {
+            let _ = std::fs::remove_dir_all(&fresh);
+            return Err(e);
+        }
+        // Windows cannot rename a folder with running programs in it.
+        self.stop_all();
+        if target.exists() {
+            std::fs::rename(&target, &old)
+                .map_err(|e| format!("Alte KI-Engine lässt sich nicht ersetzen: {e}"))?;
+        }
+        if let Err(e) = std::fs::rename(&fresh, &target) {
+            let _ = std::fs::rename(&old, &target);
+            return Err(format!("Neue KI-Engine lässt sich nicht einrichten: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&old);
+        Ok(())
+    }
+
+    /// Starts what the settings need and stops what they do not need.
+    ///
+    /// Fails only when speech recognition is unavailable. A missing text model is recorded in
+    /// `last_error`, because the dictation still works without it.
     pub async fn ensure_started(
         &self,
         app: &AppHandle,
@@ -214,8 +321,50 @@ impl EngineManager {
         *self.last_error.lock().unwrap() = None;
         self.touch_activity();
 
-        // 1. Start local STT server ONLY when local STT is active; otherwise stop to free VRAM
+        // Both at once, so a slowly loading text model never holds up speech recognition.
+        let (stt, llm) = tokio::join!(
+            self.ensure_stt_started(app, config),
+            self.ensure_llm_started(app, config)
+        );
+        if let Err(e) = llm {
+            *self.last_error.lock().unwrap() = Some(e);
+        }
+        if let Err(e) = &stt {
+            *self.last_error.lock().unwrap() = Some(e.clone());
+        }
+        stt?;
+        Ok(self.status(app, config))
+    }
+
+    /// True once speech recognition can take a request without waiting.
+    pub fn is_stt_ready(&self, config: &OndaConfig) -> bool {
+        match config.stt_provider {
+            SttProvider::Local => {
+                is_child_alive(&self.whisper_child)
+                    && self.active_whisper_model.lock().unwrap().as_deref()
+                        == Some(config.selected_stt_model.as_str())
+            }
+            SttProvider::Groq => !config.groq_api_key.trim().is_empty(),
+            SttProvider::Openrouter => !config.openrouter_api_key.trim().is_empty(),
+        }
+    }
+
+    pub async fn ensure_stt_started(
+        &self,
+        app: &AppHandle,
+        config: &OndaConfig,
+    ) -> Result<(), String> {
+        let _guard = self.starting_stt.lock().await;
+        // Local speech recognition only runs when it is used; otherwise the VRAM is freed.
         if config.stt_provider == SttProvider::Local {
+            let name = find_catalog_entry(&config.selected_stt_model)
+                .map(|e| e.name)
+                .unwrap_or(&config.selected_stt_model);
+            if !is_installed(&self.data_dir, &config.selected_stt_model) {
+                return Err(format!(
+                    "Das Sprachmodell „{name}“ ist noch nicht heruntergeladen."
+                ));
+            }
             if is_llama_asr_model(&config.selected_stt_model) {
                 let bin_opt = self.find_llama_binary(app);
                 let model_opt = model_path(&self.data_dir, &config.selected_stt_model);
@@ -224,6 +373,11 @@ impl EngineManager {
                 if let (Some(m_path), Some(mmproj_path)) = (model_opt, mmproj_opt) {
                     if m_path.is_file() && mmproj_path.is_file() {
                         if let Some(bin) = bin_opt {
+                            if self.llama_too_old_for(&bin, &config.selected_stt_model) {
+                                return Err(format!(
+                                    "Für „{name}“ ist die KI-Engine zu alt. Lade das Modell in den Einstellungen noch einmal herunter, dann wird sie aktualisiert."
+                                ));
+                            }
                             let needs_restart = !is_child_alive(&self.whisper_child)
                                 || self.active_whisper_model.lock().unwrap().as_deref()
                                     != Some(&config.selected_stt_model);
@@ -237,8 +391,8 @@ impl EngineManager {
                                     Some(config.selected_stt_model.clone());
                             }
                         } else {
-                            *self.last_error.lock().unwrap() = Some(
-                                "llama-server Engine fehlt für Qwen3-ASR. Bitte Modell neu herunterladen oder Einrichtung ausführen."
+                            return Err(
+                                "Die lokale KI-Engine fehlt. Lade das Sprachmodell noch einmal herunter."
                                     .to_string(),
                             );
                         }
@@ -276,8 +430,16 @@ impl EngineManager {
         } else {
             self.stop_whisper();
         }
+        Ok(())
+    }
 
-        // 2. Start Llama server ONLY when local AI cleanup is active; otherwise stop immediately (0 MB VRAM)
+    pub async fn ensure_llm_started(
+        &self,
+        app: &AppHandle,
+        config: &OndaConfig,
+    ) -> Result<(), String> {
+        let _guard = self.starting_llm.lock().await;
+        // The local text model only runs while it is used for cleanup.
         if config.cleanup_provider == CleanupProvider::Local && config.enable_ai_cleanup {
             if let (Some(bin), Some(m_path)) = (
                 self.find_llama_binary(app),
@@ -301,8 +463,7 @@ impl EngineManager {
         } else {
             self.stop_llama();
         }
-
-        Ok(self.status(app, config))
+        Ok(())
     }
 
     fn spawn_whisper(&self, bin: &Path, model: &Path, config: &OndaConfig) -> Result<(), String> {
@@ -376,6 +537,8 @@ impl EngineManager {
             .arg("4096")
             .arg("-b")
             .arg("1024")
+            .arg("-np")
+            .arg("1")
             .arg("--jinja")
             .arg("--flash-attn")
             .arg("auto")
@@ -398,12 +561,49 @@ impl EngineManager {
 
         let child = cmd
             .spawn()
-            .map_err(|e| format!("Qwen3-ASR Server konnte nicht gestartet werden: {}", e))?;
+            .map_err(|e| format!("Spracherkennungs-Server konnte nicht gestartet werden: {}", e))?;
         *self.whisper_child.lock().unwrap() = Some(child);
         Ok(())
     }
 
+    /// Starts the local text model with room for a long transcript. The one for dictations makes
+    /// room for it, because two copies push a game or the speech model out of the video memory.
+    /// The next dictation starts it again.
+    pub async fn start_side_server(
+        &self,
+        app: &AppHandle,
+        config: &OndaConfig,
+    ) -> Result<SideServer, String> {
+        let model = model_path(&self.data_dir, &config.selected_llm_model)
+            .filter(|p| p.is_file())
+            .ok_or_else(|| "Das lokale Textmodell ist noch nicht heruntergeladen.".to_string())?;
+        let bin = self
+            .find_llama_binary(app)
+            .ok_or_else(|| "Die lokale KI-Engine fehlt.".to_string())?;
+        self.stop_llama();
+        let child = self.spawn_text_server(&bin, &model, config, SIDE_PORT, "16384")?;
+        let server = SideServer {
+            child,
+            port: SIDE_PORT,
+        };
+        wait_for_health(SIDE_PORT, Duration::from_secs(90)).await?;
+        Ok(server)
+    }
+
     fn spawn_llama(&self, bin: &Path, model: &Path, config: &OndaConfig) -> Result<(), String> {
+        let child = self.spawn_text_server(bin, model, config, LLAMA_PORT, "4096")?;
+        *self.llama_child.lock().unwrap() = Some(child);
+        Ok(())
+    }
+
+    fn spawn_text_server(
+        &self,
+        bin: &Path,
+        model: &Path,
+        config: &OndaConfig,
+        port: u16,
+        context: &str,
+    ) -> Result<Child, String> {
         let mut cmd = Command::new(bin);
         let ngl = match config.gpu_backend {
             GpuBackend::Cpu => "0",
@@ -414,13 +614,15 @@ impl EngineManager {
             .arg("--host")
             .arg("127.0.0.1")
             .arg("--port")
-            .arg(LLAMA_PORT.to_string())
+            .arg(port.to_string())
             .arg("-ngl")
             .arg(ngl)
             .arg("-c")
-            .arg("4096")
+            .arg(context)
             .arg("-b")
             .arg("1024")
+            .arg("-np")
+            .arg("1")
             .arg("--jinja")
             .arg("--flash-attn")
             .arg("auto")
@@ -439,11 +641,8 @@ impl EngineManager {
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("llama-server konnte nicht gestartet werden: {}", e))?;
-        *self.llama_child.lock().unwrap() = Some(child);
-        Ok(())
+        cmd.spawn()
+            .map_err(|e| format!("llama-server konnte nicht gestartet werden: {}", e))
     }
 
     pub fn stop_whisper(&self) {
@@ -527,6 +726,45 @@ struct GhAsset {
     browser_download_url: String,
 }
 
+/// Reads the number out of "version: 1.2.0-dev (build 13669, commit 1e448e405)" and out of the
+/// older "version: 13669 (1e448e405)".
+fn parse_llama_build(output: &str) -> u32 {
+    let digits = |s: &str| {
+        s.trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .ok()
+    };
+    if let Some(pos) = output.find("build ") {
+        if let Some(n) = digits(&output[pos + 6..]) {
+            return n;
+        }
+    }
+    output
+        .find("version:")
+        .and_then(|pos| digits(&output[pos + 8..]))
+        .unwrap_or(0)
+}
+
+/// The assets of the llama.cpp release Onda was tested with, or of the newest one.
+async fn fetch_llama_assets() -> Result<Vec<GhAsset>, String> {
+    let url = format!(
+        "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{LLAMA_TESTED_TAG}"
+    );
+    if let Ok(resp) = github_client().get(&url).send().await {
+        if resp.status().is_success() {
+            if let Ok(release) = resp.json::<GhRelease>().await {
+                if !release.assets.is_empty() {
+                    return Ok(release.assets);
+                }
+            }
+        }
+    }
+    fetch_latest_assets("ggml-org/llama.cpp").await
+}
+
 async fn fetch_latest_assets(repo: &str) -> Result<Vec<GhAsset>, String> {
     let client = github_client();
 
@@ -586,7 +824,7 @@ async fn ensure_windows_cuda12_dlls(
     }
 
     // Download cudart-llama-bin-win-cuda-12.4-x64.zip from ggml-org/llama.cpp releases
-    let llama_assets = fetch_latest_assets("ggml-org/llama.cpp").await?;
+    let llama_assets = fetch_llama_assets().await?;
     let rt_asset = find_matching_asset(
         &llama_assets,
         &[
@@ -606,10 +844,10 @@ async fn ensure_windows_cuda12_dlls(
     )
     .await?;
 
-    emit_extracting(app, "engine-whisper-cudart", "Installiere CUDA DLLs…");
+    emit_extracting(app, "engine-whisper-cudart", "CUDA-Dateien werden installiert");
     extract_dlls_flat(&rt_archive, target_bin_dir)?;
     let _ = std::fs::remove_file(&rt_archive);
-    emit_done(app, "engine-whisper-cudart", "CUDA 12.4 Runtime bereit");
+    emit_done(app, "engine-whisper-cudart", "CUDA-Dateien");
     Ok(())
 }
 
@@ -628,12 +866,12 @@ async fn install_whisper_engine(
         // and automatically run `brew install whisper-cpp` when Homebrew is available.
         let _ = (llama_dir, backend);
         if find_in_path("whisper-server").is_some() {
-            emit_done(app, "engine-whisper", "Whisper Engine bereit");
+            emit_done(app, "engine-whisper", "Whisper");
             return Ok(());
         }
 
         if let Some(brew_bin) = find_in_path("brew") {
-            emit_extracting(app, "engine-whisper", "Installiere whisper-cpp via Homebrew…");
+            emit_extracting(app, "engine-whisper", "Whisper wird mit Homebrew installiert");
             let status = tokio::task::spawn_blocking(move || {
                 Command::new(brew_bin)
                     .args(["install", "whisper-cpp"])
@@ -646,7 +884,7 @@ async fn install_whisper_engine(
             .map_err(|e| format!("Homebrew konnte nicht gestartet werden: {}", e))?;
 
             if status.status.success() && find_in_path("whisper-server").is_some() {
-                emit_done(app, "engine-whisper", "Whisper Engine (Homebrew) bereit");
+                emit_done(app, "engine-whisper", "Whisper");
                 return Ok(());
             }
 
@@ -693,7 +931,7 @@ async fn install_whisper_engine(
         )
         .await?;
 
-        emit_extracting(app, "engine-whisper", "Entpacke Whisper Engine…");
+        emit_extracting(app, "engine-whisper", "Whisper");
         extract_archive(&archive_path, dest_dir)?;
         let _ = std::fs::remove_file(&archive_path);
 
@@ -706,7 +944,7 @@ async fn install_whisper_engine(
             ensure_windows_cuda12_dlls(app, &bin_dir, llama_dir).await?;
         }
 
-        emit_done(app, "engine-whisper", "Whisper Engine bereit");
+        emit_done(app, "engine-whisper", "Whisper");
         Ok(())
     }
 
@@ -724,7 +962,7 @@ async fn install_llama_engine(
     cuda_version: Option<&str>,
 ) -> Result<(), String> {
     let _ = tokio::fs::create_dir_all(dest_dir).await;
-    let assets = fetch_latest_assets("ggml-org/llama.cpp").await?;
+    let assets = fetch_llama_assets().await?;
 
     #[cfg(target_os = "macos")]
     {
@@ -745,13 +983,13 @@ async fn install_llama_engine(
             &archive_path,
         )
         .await?;
-        emit_extracting(app, "engine-llama", "Entpacke lokale KI-Engine…");
+        emit_extracting(app, "engine-llama", "KI-Engine");
         extract_archive(&archive_path, dest_dir)?;
         let _ = std::fs::remove_file(&archive_path);
         if let Some(bin) = find_file_recursive(dest_dir, "llama-server") {
             ensure_unix_executable(&bin);
         }
-        emit_done(app, "engine-llama", "Lokale KI-Engine bereit");
+        emit_done(app, "engine-llama", "KI-Engine");
         Ok(())
     }
 
@@ -804,7 +1042,7 @@ async fn install_llama_engine(
             &main_archive,
         )
         .await?;
-        emit_extracting(app, "engine-llama", "Entpacke lokale KI-Engine…");
+        emit_extracting(app, "engine-llama", "KI-Engine");
         extract_archive(&main_archive, dest_dir)?;
         let _ = std::fs::remove_file(&main_archive);
 
@@ -838,7 +1076,7 @@ async fn install_llama_engine(
             }
         }
 
-        emit_done(app, "engine-llama", "Lokale KI-Engine bereit");
+        emit_done(app, "engine-llama", "KI-Engine");
         Ok(())
     }
 
@@ -1083,7 +1321,7 @@ fn silent_warmup_wav() -> Vec<u8> {
 /// so one-time GPU shader/PTX JIT compilation (e.g. NVIDIA Blackwell sm_120 or Apple Metal)
 /// finishes during setup instead of slowing down the user's very first dictation.
 async fn warmup_whisper(app: &AppHandle) {
-    emit_extracting(app, "engine-warmup", "GPU-Shader werden aufgewärmt…");
+    emit_extracting(app, "engine-warmup", "Grafikkarte wird vorbereitet");
 
     let wav_bytes = silent_warmup_wav();
     if wav_bytes.is_empty() {
@@ -1112,12 +1350,12 @@ async fn warmup_whisper(app: &AppHandle) {
         }
     }
 
-    emit_done(app, "engine-warmup", "GPU aufgewärmt & bereit");
+    emit_done(app, "engine-warmup", "Grafikkarte");
 }
 
 /// Warms up `llama-server` running a multimodal ASR model (e.g. Qwen3-ASR) on `WHISPER_PORT`.
 async fn warmup_llama_asr(app: &AppHandle) {
-    emit_extracting(app, "engine-warmup", "Qwen3-ASR GPU-Shader werden aufgewärmt…");
+    emit_extracting(app, "engine-warmup", "Grafikkarte wird vorbereitet");
 
     let wav_bytes = silent_warmup_wav();
     if wav_bytes.is_empty() {
@@ -1160,7 +1398,7 @@ async fn warmup_llama_asr(app: &AppHandle) {
             .await;
     }
 
-    emit_done(app, "engine-warmup", "GPU aufgewärmt & bereit");
+    emit_done(app, "engine-warmup", "Grafikkarte");
 }
 
 async fn warmup_llama() {
@@ -1230,6 +1468,14 @@ mod tests {
         assert_eq!(found.as_deref(), Some(bin.as_path()));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn llama_build_number_is_read_from_both_version_formats() {
+        let new = "version: 1.2.0-dev (build 13669, commit 1e448e405)\nbuilt with Clang";
+        assert_eq!(parse_llama_build(new), 13669);
+        assert_eq!(parse_llama_build("version: 7213 (abc)\nbuilt with MSVC"), 7213);
+        assert_eq!(parse_llama_build("unknown option"), 0);
     }
 
     #[test]

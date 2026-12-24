@@ -13,22 +13,22 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub fn recommend_models_for_nvidia(vram_gb: f64) -> (&'static str, &'static str) {
     if vram_gb >= 28.0 {
         // 32+ GB (RTX 5090 / Workstation)
-        ("qwen3-asr-1.7b-bf16", "gemma-4-26b-a4b-it-ud-q4_k_xl")
+        ("cohere-transcribe-2-q8_0", "gemma-4-26b-a4b-it-ud-q4_k_xl")
     } else if vram_gb >= 22.0 {
         // 24 GB (RTX 4090 / 3090)
-        ("qwen3-asr-1.7b-bf16", "gemma-4-12b-it-q6_k")
+        ("cohere-transcribe-2-q8_0", "gemma-4-12b-it-q6_k")
     } else if vram_gb >= 15.0 {
         // 16 GB (RTX 5080 / 4080 / 4070 Ti Super)
-        ("qwen3-asr-1.7b-q8_0", "gemma-4-12b-it-q4_k_m")
+        ("cohere-transcribe-2-q8_0", "gemma-4-12b-it-q4_k_m")
     } else if vram_gb >= 11.0 {
         // 12 GB (RTX 5070 / 4070 / 3060 12 GB)
-        ("whisper-large-v3-turbo-fp16", "qwen3.5-9b-q4_k_m")
+        ("cohere-transcribe-2-q8_0", "qwen3.5-9b-q4_k_m")
     } else if vram_gb >= 7.5 {
         // 8 GB (RTX 4060 / 3070)
-        ("whisper-large-v3-turbo-q8_0", "qwen3.5-4b-q4_k_m")
+        ("cohere-transcribe-2-q8_0", "qwen3.5-4b-q4_k_m")
     } else {
         // <= 6 GB
-        ("whisper-large-v3-turbo-q5_0", "qwen3-1.7b-q4_k_m")
+        ("cohere-transcribe-2-nano-q8_0", "qwen3-1.7b-q4_k_m")
     }
 }
 
@@ -260,42 +260,42 @@ mod tests {
     fn nvidia_recommendations_scale_across_vram_tiers_including_rtx_5080() {
         // RTX 5090 (31.8 GiB)
         let (stt, llm) = recommend_models_for_nvidia(31.8);
-        assert_eq!(stt, "qwen3-asr-1.7b-bf16");
+        assert_eq!(stt, "cohere-transcribe-2-q8_0");
         assert_eq!(llm, "gemma-4-26b-a4b-it-ud-q4_k_xl");
         assert!(find_catalog_entry(stt).is_some());
         assert!(find_catalog_entry(llm).is_some());
 
         // RTX 4090 (23.99 GiB)
         let (stt, llm) = recommend_models_for_nvidia(23.99);
-        assert_eq!(stt, "qwen3-asr-1.7b-bf16");
+        assert_eq!(stt, "cohere-transcribe-2-q8_0");
         assert_eq!(llm, "gemma-4-12b-it-q6_k");
         assert!(find_catalog_entry(stt).is_some());
         assert!(find_catalog_entry(llm).is_some());
 
         // RTX 5080 (16303 MiB = 15.92 GiB)
         let (stt, llm) = recommend_models_for_nvidia(16303.0 / 1024.0);
-        assert_eq!(stt, "qwen3-asr-1.7b-q8_0");
+        assert_eq!(stt, "cohere-transcribe-2-q8_0");
         assert_eq!(llm, "gemma-4-12b-it-q4_k_m");
         assert!(find_catalog_entry(stt).is_some());
         assert!(find_catalog_entry(llm).is_some());
 
         // RTX 5070 (11.9 GiB)
         let (stt, llm) = recommend_models_for_nvidia(11.9);
-        assert_eq!(stt, "whisper-large-v3-turbo-fp16");
+        assert_eq!(stt, "cohere-transcribe-2-q8_0");
         assert_eq!(llm, "qwen3.5-9b-q4_k_m");
         assert!(find_catalog_entry(stt).is_some());
         assert!(find_catalog_entry(llm).is_some());
 
         // RTX 4060 (7.9 GiB)
         let (stt, llm) = recommend_models_for_nvidia(7.9);
-        assert_eq!(stt, "whisper-large-v3-turbo-q8_0");
+        assert_eq!(stt, "cohere-transcribe-2-q8_0");
         assert_eq!(llm, "qwen3.5-4b-q4_k_m");
         assert!(find_catalog_entry(stt).is_some());
         assert!(find_catalog_entry(llm).is_some());
 
         // 6 GB GPU
         let (stt, llm) = recommend_models_for_nvidia(6.0);
-        assert_eq!(stt, "whisper-large-v3-turbo-q5_0");
+        assert_eq!(stt, "cohere-transcribe-2-nano-q8_0");
         assert_eq!(llm, "qwen3-1.7b-q4_k_m");
         assert!(find_catalog_entry(stt).is_some());
         assert!(find_catalog_entry(llm).is_some());

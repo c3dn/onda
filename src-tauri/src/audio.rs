@@ -1,40 +1,68 @@
+use crate::dsp::{
+    encode_wav_16k, find_split, is_silent, normalize_speech, resample_to_16k, split_all,
+    ChannelMixer,
+};
 use crate::types::AudioLevelPayload;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 
+/// Live chunks are only cut once this much audio exists. Shorter pieces cost accuracy: the model
+/// loses context, and every seam risks a wrong full stop or a wrong capital letter.
+const LIVE_CHUNK_MIN_S: f32 = 12.0;
+/// Speech models work on windows of about 30 s, so nothing longer is sent in one piece.
+const LIVE_CHUNK_MAX_S: f32 = 25.0;
+const FINAL_CHUNK_MAX_S: f32 = 28.0;
+
 pub struct RecordedAudio {
-    pub wav_bytes: Vec<u8>,
     pub duration_ms: u64,
+    /// Time from pressing the key until the microphone delivered its first samples.
+    pub mic_ready_ms: u64,
     pub raw_samples: Vec<f32>,
     pub sample_rate: u32,
 }
 
 impl RecordedAudio {
-    /// Encodes only the remaining tail starting from `offset_samples` into 16 kHz mono WAV.
-    /// Returns `Ok(None)` when the tail is shorter than `min_duration_ms` or completely silent.
-    pub fn wav_since(
+    pub fn seconds_since(&self, offset_samples: usize) -> f32 {
+        if self.sample_rate == 0 {
+            return 0.0;
+        }
+        self.raw_samples.len().saturating_sub(offset_samples) as f32 / self.sample_rate as f32
+    }
+
+    /// Encodes everything from `offset_samples` on as 16 kHz WAV pieces that are cut at pauses.
+    /// Empty when nothing was said.
+    pub fn wavs_since(
         &self,
         offset_samples: usize,
-        min_duration_ms: u64,
         whisper_mode: bool,
-    ) -> Result<Option<(Vec<u8>, u64)>, String> {
-        if offset_samples >= self.raw_samples.len() || self.sample_rate == 0 {
-            return Ok(None);
+    ) -> Result<Vec<Vec<u8>>, String> {
+        if self.sample_rate == 0 || offset_samples >= self.raw_samples.len() {
+            return Ok(Vec::new());
         }
-        let slice = &self.raw_samples[offset_samples..];
-        let tail_ms = ((slice.len() as u64) * 1000) / (self.sample_rate as u64);
-        if tail_ms < min_duration_ms || is_effectively_silent(slice) {
-            return Ok(None);
-        }
-        let resampled = resample_to_16khz(slice, self.sample_rate);
-        let wav = encode_wav_16k(&resampled, whisper_mode)?;
-        Ok(Some((wav, tail_ms)))
+        let tail = &self.raw_samples[offset_samples..];
+        split_all(tail, self.sample_rate, LIVE_CHUNK_MIN_S, FINAL_CHUNK_MAX_S)
+            .into_iter()
+            .map(|(a, b)| &tail[a..b])
+            .filter(|part| !is_silent(part, self.sample_rate))
+            .map(|part| prepare_wav(part, self.sample_rate, whisper_mode))
+            .collect()
     }
+}
+
+/// Turns captured audio into what the speech model gets to hear.
+pub fn prepare_wav(samples: &[f32], rate: u32, whisper_mode: bool) -> Result<Vec<u8>, String> {
+    let mut mono = resample_to_16k(samples, rate);
+    if whisper_mode {
+        mono = apply_whisper_gain(&mono);
+    } else {
+        normalize_speech(&mut mono, crate::dsp::STT_RATE);
+    }
+    encode_wav_16k(&mono)
 }
 
 struct CaptureReadHandle {
@@ -49,10 +77,8 @@ enum AudioCmd {
         reply: oneshot::Sender<Result<(), String>>,
     },
     StopRecording {
-        whisper_mode: bool,
         reply: oneshot::Sender<Result<RecordedAudio, String>>,
     },
-    CancelRecording,
     StartMicTest {
         device_name: Option<String>,
         app: AppHandle,
@@ -78,11 +104,10 @@ impl AudioManager {
         Self { tx, active_capture }
     }
 
-    /// Takes a streaming chunk snapshot from the live recording buffer starting at `offset_samples`.
-    /// Only triggers once at least 3.5s of unprocessed audio exist, preferring a natural pause/silence
-    /// boundary so words are never cut mid-syllable.
-    /// Returns `Some((wav_bytes, new_offset_samples))`. If the chunk is pure silence, `wav_bytes` is empty
-    /// so the caller can advance `offset_samples` without calling STT.
+    /// Takes the next finished chunk from the running recording, starting at `offset_samples`.
+    ///
+    /// Returns `Some((wav, next_offset))` once enough audio exists and the speaker paused. The WAV
+    /// is empty when the chunk held no speech, so the caller can move on without calling the model.
     pub fn snapshot_wav_since(
         &self,
         offset_samples: usize,
@@ -93,78 +118,30 @@ impl AudioManager {
             let handle = guard.as_ref()?;
             (handle.samples.clone(), handle.sample_rate)
         };
-
         if sample_rate == 0 {
             return None;
         }
 
-        let min_samples = (sample_rate as usize * 35) / 10; // 3.5 s
-        let max_samples = sample_rate as usize * 5; // 5.0 s
-        let search_floor_offset = (sample_rate as usize * 26) / 10; // 2.6 s
-        let window_len = ((sample_rate as usize) * 120 / 1000).max(160); // 120 ms window
-        let step = (window_len / 2).max(1);
-
-        let (chunk, split_end) = {
+        // Copy only when there is enough to look at, and analyse outside the lock: the audio
+        // callback needs it too.
+        let pending = {
             let guard = samples_arc.lock().ok()?;
-            let total = guard.len();
-            if total < offset_samples + min_samples {
+            let min = (LIVE_CHUNK_MIN_S * sample_rate as f32) as usize;
+            if guard.len() < offset_samples + min {
                 return None;
             }
-
-            let search_start = (offset_samples + search_floor_offset)
-                .min(total.saturating_sub(window_len));
-            let mut chosen_split: Option<usize> = None;
-            let mut quietest_rms = f32::MAX;
-            let mut quietest_mid = total;
-
-            if total >= window_len && search_start + window_len <= total {
-                let mut pos = total - window_len;
-                loop {
-                    let slice = &guard[pos..pos + window_len];
-                    let rms = window_rms(slice);
-                    let mid = pos + window_len / 2;
-
-                    if rms < quietest_rms {
-                        quietest_rms = rms;
-                        quietest_mid = mid;
-                    }
-
-                    // Natural speech pause detected
-                    if rms < 0.015 {
-                        chosen_split = Some(mid);
-                        break;
-                    }
-
-                    if pos < search_start + step {
-                        break;
-                    }
-                    pos -= step;
-                }
-            }
-
-            let split_end = if let Some(mid) = chosen_split {
-                mid
-            } else if total >= offset_samples + max_samples {
-                quietest_mid
-            } else {
-                // Wait a bit longer for a natural pause before forcing a split
-                return None;
-            };
-
-            if split_end <= offset_samples {
-                return None;
-            }
-
-            (guard[offset_samples..split_end].to_vec(), split_end)
+            guard[offset_samples..].to_vec()
         };
-
-        if is_effectively_silent(&chunk) {
-            return Some((Vec::new(), split_end));
+        let cut = find_split(&pending, sample_rate, LIVE_CHUNK_MIN_S, LIVE_CHUNK_MAX_S)?;
+        if cut == 0 {
+            return None;
         }
-
-        let resampled = resample_to_16khz(&chunk, sample_rate);
-        let wav = encode_wav_16k(&resampled, whisper_mode).ok()?;
-        Some((wav, split_end))
+        let chunk = &pending[..cut];
+        if is_silent(chunk, sample_rate) {
+            return Some((Vec::new(), offset_samples + cut));
+        }
+        let wav = prepare_wav(chunk, sample_rate, whisper_mode).ok()?;
+        Some((wav, offset_samples + cut))
     }
 
     pub fn list_microphones() -> Vec<String> {
@@ -201,21 +178,14 @@ impl AudioManager {
             .map_err(|_| "Audio worker dropped reply".to_string())?
     }
 
-    pub async fn stop_recording(&self, whisper_mode: bool) -> Result<RecordedAudio, String> {
+    pub async fn stop_recording(&self) -> Result<RecordedAudio, String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(AudioCmd::StopRecording {
-                whisper_mode,
-                reply: reply_tx,
-            })
+            .send(AudioCmd::StopRecording { reply: reply_tx })
             .map_err(|_| "Audio worker disconnected".to_string())?;
         reply_rx
             .await
             .map_err(|_| "Audio worker dropped reply".to_string())?
-    }
-
-    pub fn cancel_recording(&self) {
-        let _ = self.tx.send(AudioCmd::CancelRecording);
     }
 
     pub async fn start_mic_test(
@@ -242,10 +212,10 @@ impl AudioManager {
 }
 
 struct ActiveCapture {
-    _stream: cpal::Stream,
+    stream: Capture,
     samples: Arc<Mutex<Vec<f32>>>,
     sample_rate: u32,
-    started_at: Instant,
+    first_audio_ms: Arc<AtomicU64>,
 }
 
 fn audio_worker(
@@ -253,7 +223,8 @@ fn audio_worker(
     active_capture: Arc<Mutex<Option<CaptureReadHandle>>>,
 ) {
     let mut recording: Option<ActiveCapture> = None;
-    let mut mic_test: Option<cpal::Stream> = None;
+    let mut mic_test: Option<ActiveCapture> = None;
+    let mut devices = DeviceCache::default();
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -267,18 +238,13 @@ fn audio_worker(
                 drop(recording.take());
                 *active_capture.lock().unwrap() = None;
 
-                match open_input_stream(device_name.as_deref(), true, app) {
-                    Ok((stream, samples, sample_rate)) => {
+                match open_metered_mic(&mut devices, device_name.as_deref(), true, app) {
+                    Ok(cap) => {
                         *active_capture.lock().unwrap() = Some(CaptureReadHandle {
-                            samples: samples.clone(),
-                            sample_rate,
+                            samples: cap.samples.clone(),
+                            sample_rate: cap.sample_rate,
                         });
-                        recording = Some(ActiveCapture {
-                            _stream: stream,
-                            samples,
-                            sample_rate,
-                            started_at: Instant::now(),
-                        });
+                        recording = Some(cap);
                         let _ = reply.send(Ok(()));
                     }
                     Err(e) => {
@@ -286,40 +252,27 @@ fn audio_worker(
                     }
                 }
             }
-            AudioCmd::StopRecording {
-                whisper_mode,
-                reply,
-            } => {
+            AudioCmd::StopRecording { reply } => {
                 *active_capture.lock().unwrap() = None;
-                if let Some(cap) = recording.take() {
-                    drop(cap._stream);
-                    let duration_ms = cap.started_at.elapsed().as_millis() as u64;
-                    let raw_samples = cap.samples.lock().unwrap().clone();
-                    if raw_samples.is_empty() {
-                        let _ = reply.send(Err("Keine Audiodaten aufgenommen".to_string()));
-                    } else {
-                        let resampled = resample_to_16khz(&raw_samples, cap.sample_rate);
-                        match encode_wav_16k(&resampled, whisper_mode) {
-                            Ok(wav_bytes) => {
-                                let _ = reply.send(Ok(RecordedAudio {
-                                    wav_bytes,
-                                    duration_ms,
-                                    raw_samples,
-                                    sample_rate: cap.sample_rate,
-                                }));
-                            }
-                            Err(e) => {
-                                let _ = reply.send(Err(e));
-                            }
+                let result = match recording.take() {
+                    None => Err("Keine aktive Aufnahme".to_string()),
+                    Some(cap) => {
+                        drop(cap.stream);
+                        let raw_samples = std::mem::take(&mut *cap.samples.lock().unwrap());
+                        if raw_samples.is_empty() {
+                            Err("Das Mikrofon hat keinen Ton geliefert.".to_string())
+                        } else {
+                            Ok(RecordedAudio {
+                                duration_ms: raw_samples.len() as u64 * 1000
+                                    / cap.sample_rate.max(1) as u64,
+                                mic_ready_ms: cap.first_audio_ms.load(Ordering::Relaxed),
+                                raw_samples,
+                                sample_rate: cap.sample_rate,
+                            })
                         }
                     }
-                } else {
-                    let _ = reply.send(Err("Keine aktive Aufnahme".to_string()));
-                }
-            }
-            AudioCmd::CancelRecording => {
-                *active_capture.lock().unwrap() = None;
-                recording = None;
+                };
+                let _ = reply.send(result);
             }
             AudioCmd::StartMicTest {
                 device_name,
@@ -327,9 +280,9 @@ fn audio_worker(
                 reply,
             } => {
                 drop(mic_test.take());
-                match open_input_stream(device_name.as_deref(), false, app) {
-                    Ok((stream, _, _)) => {
-                        mic_test = Some(stream);
+                match open_metered_mic(&mut devices, device_name.as_deref(), false, app) {
+                    Ok(cap) => {
+                        mic_test = Some(cap);
                         let _ = reply.send(Ok(()));
                     }
                     Err(e) => {
@@ -344,54 +297,235 @@ fn audio_worker(
     }
 }
 
-fn open_input_stream(
+/// Remembers the last opened microphone. Looking a device up by name walks through every audio
+/// device in the system, and that time would be missing at the start of the recording.
+#[derive(Default)]
+pub struct DeviceCache {
+    last: Option<(String, cpal::Device)>,
+}
+
+impl DeviceCache {
+    fn microphone(&mut self, name: Option<&str>) -> Result<cpal::Device, String> {
+        let host = cpal::default_host();
+        if let Some(target) = name {
+            if let Some((cached, device)) = &self.last {
+                if cached == target {
+                    return Ok(device.clone());
+                }
+            }
+            let found = host
+                .input_devices()
+                .ok()
+                .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(target)));
+            if let Some(device) = found {
+                self.last = Some((target.to_string(), device.clone()));
+                return Ok(device);
+            }
+        }
+        host.default_input_device().ok_or_else(|| {
+            "Kein Mikrofon gefunden. Bitte prüfe deine Audio-Einstellungen.".to_string()
+        })
+    }
+}
+
+pub enum CaptureSource<'a> {
+    Microphone(Option<&'a str>),
+    /// What the computer is playing, recorded from the default output device (Windows only).
+    SystemAudio,
+}
+
+/// An open audio source. Dropping it ends the recording.
+pub enum Capture {
+    Device(#[allow(dead_code)] cpal::Stream),
+    #[cfg(debug_assertions)]
+    File(Arc<std::sync::atomic::AtomicBool>),
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if let Self::File(stop) = self {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Debug builds can play a WAV file instead of listening to a device. That way the whole app can
+/// be tried out without recording anybody: `ONDA_FAKE_MIC` and `ONDA_FAKE_SYSTEM`.
+#[cfg(debug_assertions)]
+fn open_file_capture(
+    source: &CaptureSource,
+    mut on_audio: impl FnMut(Vec<f32>) + Send + 'static,
+) -> Result<Result<(Capture, u32), String>, impl FnMut(Vec<f32>) + Send + 'static> {
+    let variable = match source {
+        CaptureSource::Microphone(_) => "ONDA_FAKE_MIC",
+        CaptureSource::SystemAudio => "ONDA_FAKE_SYSTEM",
+    };
+    let Some(path) = std::env::var_os(variable) else {
+        return Err(on_audio);
+    };
+    let read = || -> Result<(Vec<f32>, u32), String> {
+        let mut reader = hound::WavReader::open(&path).map_err(|e| e.to_string())?;
+        let rate = reader.spec().sample_rate;
+        let samples = reader
+            .samples::<i16>()
+            .map(|s| s.map(|s| s as f32 / 32_768.0).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<f32>, String>>()?;
+        Ok((samples, rate))
+    };
+    Ok(read().map(|(samples, rate)| {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        std::thread::spawn(move || {
+            let begun = Instant::now();
+            let step = rate as usize / 100;
+            let mut at = 0;
+            while !stopped.load(Ordering::SeqCst) {
+                let due = (begun.elapsed().as_secs_f64() * rate as f64) as usize;
+                while at + step <= due {
+                    let block: Vec<f32> = (at..at + step)
+                        .map(|i| samples.get(i).copied().unwrap_or(0.0))
+                        .collect();
+                    on_audio(block);
+                    at += step;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        (Capture::File(stop), rate)
+    }))
+}
+
+/// Opens an audio source and hands mono samples at the device's own rate to `on_audio`.
+pub fn open_capture(
+    devices: &mut DeviceCache,
+    source: CaptureSource,
+    on_audio: impl FnMut(Vec<f32>) + Send + 'static,
+    on_error: impl Fn(String) + Send + 'static,
+) -> Result<(Capture, u32), String> {
+    #[cfg(debug_assertions)]
+    let on_audio = match open_file_capture(&source, on_audio) {
+        Ok(result) => return result,
+        Err(on_audio) => on_audio,
+    };
+    let (device, supported) = match source {
+        CaptureSource::Microphone(name) => {
+            let mut device = devices.microphone(name)?;
+            let mut config = device.default_input_config();
+            if config.is_err() && devices.last.take().is_some() {
+                // The remembered device was unplugged: look it up again.
+                device = devices.microphone(name)?;
+                config = device.default_input_config();
+            }
+            let config =
+                config.map_err(|e| format!("Mikrofon-Konfiguration nicht lesbar: {}", e))?;
+            (device, config)
+        }
+        CaptureSource::SystemAudio => {
+            if !cfg!(target_os = "windows") {
+                return Err("Systemton lässt sich bisher nur unter Windows aufnehmen.".to_string());
+            }
+            let device = cpal::default_host()
+                .default_output_device()
+                .ok_or_else(|| "Kein Ausgabegerät für den Systemton gefunden.".to_string())?;
+            let config = device
+                .default_output_config()
+                .map_err(|e| format!("Ausgabegerät nicht lesbar: {}", e))?;
+            (device, config)
+        }
+    };
+
+    let sample_rate = supported.sample_rate().0;
+    let mixer = ChannelMixer::new(supported.channels() as usize);
+    let config: cpal::StreamConfig = supported.clone().into();
+    let err_fn = move |err: cpal::StreamError| on_error(err.to_string());
+
+    fn build<T: cpal::SizedSample + Send + 'static>(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        mut mixer: ChannelMixer,
+        to_f32: fn(T) -> f32,
+        mut on_audio: impl FnMut(Vec<f32>) + Send + 'static,
+        err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
+    ) -> Result<cpal::Stream, cpal::BuildStreamError> {
+        device.build_input_stream(
+            config,
+            move |data: &[T], _| on_audio(mixer.mix(data, to_f32)),
+            err_fn,
+            None,
+        )
+    }
+
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::F32 => {
+            build::<f32>(&device, &config, mixer, |s| s, on_audio, err_fn)
+        }
+        cpal::SampleFormat::I16 => build::<i16>(
+            &device,
+            &config,
+            mixer,
+            |s| s as f32 / 32_768.0,
+            on_audio,
+            err_fn,
+        ),
+        cpal::SampleFormat::I32 => build::<i32>(
+            &device,
+            &config,
+            mixer,
+            |s| (s as f64 / 2_147_483_648.0) as f32,
+            on_audio,
+            err_fn,
+        ),
+        cpal::SampleFormat::U16 => build::<u16>(
+            &device,
+            &config,
+            mixer,
+            |s| s as f32 / 32_768.0 - 1.0,
+            on_audio,
+            err_fn,
+        ),
+        other => return Err(format!("Audioformat wird nicht unterstützt: {:?}", other)),
+    }
+    .map_err(|e| format!("Audio-Stream konnte nicht gestartet werden: {}", e))?;
+
+    stream
+        .play()
+        .map_err(|e| format!("Aufnahme fehlgeschlagen: {}", e))?;
+    Ok((Capture::Device(stream), sample_rate))
+}
+
+/// Opens the microphone, keeps the samples if asked to, and feeds the level meter of the UI.
+fn open_metered_mic(
+    devices: &mut DeviceCache,
     device_name: Option<&str>,
     collect_samples: bool,
     app: AppHandle,
-) -> Result<(cpal::Stream, Arc<Mutex<Vec<f32>>>, u32), String> {
-    let host = cpal::default_host();
-    let device = if let Some(target) = device_name {
-        host.input_devices()
-            .ok()
-            .and_then(|mut iter| iter.find(|d| d.name().ok().as_deref() == Some(target)))
-            .or_else(|| host.default_input_device())
-    } else {
-        host.default_input_device()
-    }
-    .ok_or_else(|| "Kein Mikrofon gefunden. Bitte prüfe deine Audio-Einstellungen.".to_string())?;
-
-    let supported = device
-        .default_input_config()
-        .map_err(|e| format!("Mikrofon-Konfiguration nicht lesbar: {}", e))?;
-
-    let sample_rate = supported.sample_rate().0;
-    let channels = supported.channels() as usize;
-    let config: cpal::StreamConfig = supported.clone().into();
-
-    let samples = Arc::new(Mutex::new(Vec::<f32>::with_capacity(sample_rate as usize * 15)));
-    let samples_clone = samples.clone();
+) -> Result<ActiveCapture, String> {
     let started_at = Instant::now();
-    let meter = Arc::new(Mutex::new(AudioMeter::new(sample_rate)));
+    let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let first_audio_ms = Arc::new(AtomicU64::new(0));
+    let rate_cell = Arc::new(std::sync::OnceLock::<u32>::new());
 
-    let handle_chunk = move |mono: Vec<f32>| {
-        // Keep raw captured PCM completely untouched for Whisper/transcription
-        if collect_samples {
-            if let Ok(mut guard) = samples_clone.lock() {
-                guard.extend_from_slice(&mono);
-            }
-        }
-
+    let sink = samples.clone();
+    let first = first_audio_ms.clone();
+    let rate = rate_cell.clone();
+    let mut meter: Option<AudioMeter> = None;
+    let on_audio = move |mono: Vec<f32>| {
         if mono.is_empty() {
             return;
         }
-
-        let frame = if let Ok(mut m) = meter.lock() {
-            m.push_samples(&mono)
-        } else {
-            None
-        };
-
-        if let Some(frame) = frame {
+        if first.load(Ordering::Relaxed) == 0 {
+            first.store((started_at.elapsed().as_millis() as u64).max(1), Ordering::Relaxed);
+        }
+        if collect_samples {
+            if let Ok(mut guard) = sink.lock() {
+                guard.extend_from_slice(&mono);
+            }
+        }
+        // The rate is known right after the stream was opened.
+        let Some(&sr) = rate.get() else { return };
+        let meter = meter.get_or_insert_with(|| AudioMeter::new(sr));
+        if let Some(frame) = meter.push_samples(&mono) {
             let _ = app.emit(
                 "onda://audio-level",
                 AudioLevelPayload {
@@ -406,137 +540,23 @@ fn open_input_stream(
         }
     };
 
-    let err_fn = |err| {
-        eprintln!("[onda-audio] stream error: {}", err);
-    };
-
-    let stream = match supported.sample_format() {
-        cpal::SampleFormat::F32 => {
-            let cb = handle_chunk;
-            device.build_input_stream(
-                &config,
-                move |data: &[f32], _| {
-                    let mono = downmix_f32(data, channels);
-                    cb(mono);
-                },
-                err_fn,
-                None,
-            )
-        }
-        cpal::SampleFormat::I16 => {
-            let cb = handle_chunk;
-            device.build_input_stream(
-                &config,
-                move |data: &[i16], _| {
-                    let mono = downmix_i16(data, channels);
-                    cb(mono);
-                },
-                err_fn,
-                None,
-            )
-        }
-        cpal::SampleFormat::U16 => {
-            let cb = handle_chunk;
-            device.build_input_stream(
-                &config,
-                move |data: &[u16], _| {
-                    let mono = downmix_u16(data, channels);
-                    cb(mono);
-                },
-                err_fn,
-                None,
-            )
-        }
-        other => {
-            return Err(format!("Unsupported audio sample format: {:?}", other));
-        }
-    }
-    .map_err(|e| format!("Audio-Stream konnte nicht gestartet werden: {}", e))?;
-
-    stream
-        .play()
-        .map_err(|e| format!("Mikrofon-Aufnahme fehlgeschlagen: {}", e))?;
-
-    Ok((stream, samples, sample_rate))
-}
-
-fn downmix_f32(data: &[f32], channels: usize) -> Vec<f32> {
-    if channels <= 1 {
-        return data.to_vec();
-    }
-    data.chunks(channels)
-        .map(|frame| frame.iter().copied().sum::<f32>() / frame.len() as f32)
-        .collect()
-}
-
-fn downmix_i16(data: &[i16], channels: usize) -> Vec<f32> {
-    let scale = 1.0 / i16::MAX as f32;
-    if channels <= 1 {
-        return data.iter().map(|&s| s as f32 * scale).collect();
-    }
-    data.chunks(channels)
-        .map(|frame| {
-            let sum: f32 = frame.iter().map(|&s| s as f32 * scale).sum();
-            sum / frame.len() as f32
-        })
-        .collect()
-}
-
-fn downmix_u16(data: &[u16], channels: usize) -> Vec<f32> {
-    let to_f32 = |s: u16| (s as f32 / 32768.0) - 1.0;
-    if channels <= 1 {
-        return data.iter().map(|&s| to_f32(s)).collect();
-    }
-    data.chunks(channels)
-        .map(|frame| {
-            let sum: f32 = frame.iter().map(|&s| to_f32(s)).sum();
-            sum / frame.len() as f32
-        })
-        .collect()
-}
-
-fn resample_to_16khz(input: &[f32], src_rate: u32) -> Vec<f32> {
-    const TARGET_RATE: u32 = 16_000;
-    if src_rate == TARGET_RATE || input.len() < 2 {
-        return input.to_vec();
-    }
-    let ratio = src_rate as f64 / TARGET_RATE as f64;
-    let out_len = ((input.len() as f64) / ratio).floor() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = i as f64 * ratio;
-        let idx = pos.floor() as usize;
-        let frac = (pos - idx as f64) as f32;
-        let a = input[idx.min(input.len() - 1)];
-        let b = input[(idx + 1).min(input.len() - 1)];
-        out.push(a + (b - a) * frac);
-    }
-    out
+    let (stream, sample_rate) = open_capture(
+        devices,
+        CaptureSource::Microphone(device_name),
+        on_audio,
+        |e| eprintln!("[onda-audio] stream error: {}", e),
+    )?;
+    let _ = rate_cell.set(sample_rate);
+    Ok(ActiveCapture {
+        stream,
+        samples,
+        sample_rate,
+        first_audio_ms,
+    })
 }
 
 fn window_rms(slice: &[f32]) -> f32 {
-    if slice.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f32 = slice.iter().map(|s| s * s).sum();
-    (sum_sq / slice.len() as f32).sqrt()
-}
-
-fn is_effectively_silent(slice: &[f32]) -> bool {
-    if slice.is_empty() {
-        return true;
-    }
-    let mut max_abs = 0.0f32;
-    let mut sum_sq = 0.0f32;
-    for &s in slice {
-        let a = s.abs();
-        if a > max_abs {
-            max_abs = a;
-        }
-        sum_sq += s * s;
-    }
-    let rms = (sum_sq / slice.len() as f32).sqrt();
-    max_abs < 0.008 && rms < 0.0015
+    crate::dsp::rms(slice)
 }
 
 fn soft_knee_tanh(x: f32) -> f32 {
@@ -567,36 +587,6 @@ pub fn apply_whisper_gain(samples: &[f32]) -> Vec<f32> {
         .iter()
         .map(|&s| soft_knee_tanh(s * gain))
         .collect()
-}
-
-fn encode_wav_16k(samples: &[f32], whisper_mode: bool) -> Result<Vec<u8>, String> {
-    let processed;
-    let slice = if whisper_mode {
-        processed = apply_whisper_gain(samples);
-        processed.as_slice()
-    } else {
-        samples
-    };
-
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 16_000,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut cursor = Cursor::new(Vec::<u8>::new());
-    {
-        let mut writer =
-            hound::WavWriter::new(&mut cursor, spec).map_err(|e| e.to_string())?;
-        for &s in slice {
-            let clamped = s.clamp(-1.0, 1.0);
-            writer
-                .write_sample((clamped * i16::MAX as f32) as i16)
-                .map_err(|e| e.to_string())?;
-        }
-        writer.finalize().map_err(|e| e.to_string())?;
-    }
-    Ok(cursor.into_inner())
 }
 
 pub const AUDIO_BAND_COUNT: usize = 9;
