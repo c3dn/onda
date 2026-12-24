@@ -1,6 +1,6 @@
 [package]
 name = "onda"
-version = "0.2.8"
+version = "0.3.0"
 description = "Voice dictation and meeting notes for Windows and macOS"
 authors = ["c3dn"]
 license = "MIT"
