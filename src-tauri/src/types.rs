@@ -50,6 +50,63 @@ pub enum DictationLanguage {
     Auto,
     De,
     En,
+    Ar,
+    Cs,
+    Da,
+    El,
+    Es,
+    Fi,
+    Fr,
+    Hi,
+    Hu,
+    It,
+    Ja,
+    Ko,
+    Nl,
+    No,
+    Pl,
+    Pt,
+    Ro,
+    Ru,
+    Sv,
+    Tr,
+    Uk,
+    Vi,
+    Zh,
+}
+
+impl DictationLanguage {
+    /// ISO 639-1 code of the main language, or `None` for automatic detection.
+    pub fn code(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Auto => return None,
+            Self::DeEn | Self::De => "de",
+            Self::En => "en",
+            Self::Ar => "ar",
+            Self::Cs => "cs",
+            Self::Da => "da",
+            Self::El => "el",
+            Self::Es => "es",
+            Self::Fi => "fi",
+            Self::Fr => "fr",
+            Self::Hi => "hi",
+            Self::Hu => "hu",
+            Self::It => "it",
+            Self::Ja => "ja",
+            Self::Ko => "ko",
+            Self::Nl => "nl",
+            Self::No => "no",
+            Self::Pl => "pl",
+            Self::Pt => "pt",
+            Self::Ro => "ro",
+            Self::Ru => "ru",
+            Self::Sv => "sv",
+            Self::Tr => "tr",
+            Self::Uk => "uk",
+            Self::Vi => "vi",
+            Self::Zh => "zh",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -58,6 +115,7 @@ pub enum SttProvider {
     #[default]
     Local,
     Groq,
+    Openrouter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -67,6 +125,10 @@ pub enum CleanupProvider {
     Openrouter,
     #[default]
     Instant,
+    /// The user's own signed-in Claude Code CLI.
+    Claude,
+    /// The user's own signed-in Codex CLI (ChatGPT plan).
+    Codex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -122,11 +184,31 @@ fn default_command_hotkey() -> String {
 }
 
 fn default_openrouter_model() -> String {
-    "google/gemini-2.5-flash-lite".to_string()
+    "mistralai/mistral-5-nano".to_string()
 }
 
 pub fn default_groq_stt_model() -> String {
     "whisper-large-v3-turbo".to_string()
+}
+
+pub fn default_openrouter_stt_model() -> String {
+    "mistralai/voxtral-mini-transcribe-3-1".to_string()
+}
+
+fn default_summary_openrouter_model() -> String {
+    "mistralai/mistral-5-flash".to_string()
+}
+
+fn default_claude_model() -> String {
+    "haiku".to_string()
+}
+
+fn default_summary_claude_model() -> String {
+    "sonnet".to_string()
+}
+
+fn default_paste_last_hotkey() -> String {
+    "Alt+Shift+Z".to_string()
 }
 
 fn default_idle_unload_minutes() -> u32 {
@@ -183,6 +265,30 @@ pub struct OndaConfig {
     pub app_aware_styles: bool,
     #[serde(default = "default_app_style_rules")]
     pub app_style_rules: Vec<AppStyleRule>,
+    #[serde(default = "default_openrouter_stt_model")]
+    pub openrouter_stt_model: String,
+    /// Only use OpenRouter hosts that neither store nor train on the data.
+    #[serde(default = "default_true")]
+    pub openrouter_private: bool,
+    #[serde(default = "default_claude_model")]
+    pub claude_model: String,
+    /// Empty means the default model of the Codex CLI.
+    #[serde(default)]
+    pub codex_model: String,
+    #[serde(default)]
+    pub summary_provider: CleanupProvider,
+    #[serde(default = "default_summary_openrouter_model")]
+    pub summary_openrouter_model: String,
+    #[serde(default = "default_summary_claude_model")]
+    pub summary_claude_model: String,
+    /// Keep the small bar on screen while nothing is being dictated.
+    #[serde(default = "default_true")]
+    pub pill_always_visible: bool,
+    /// Where the user dragged the bar to: centre x and bottom y as a share of the work area.
+    #[serde(default)]
+    pub pill_position: Option<(f64, f64)>,
+    #[serde(default = "default_paste_last_hotkey")]
+    pub paste_last_hotkey: String,
 }
 
 impl Default for OndaConfig {
@@ -225,6 +331,16 @@ impl Default for OndaConfig {
             whisper_mode: false,
             app_aware_styles: true,
             app_style_rules: default_app_style_rules(),
+            openrouter_stt_model: default_openrouter_stt_model(),
+            openrouter_private: true,
+            claude_model: default_claude_model(),
+            codex_model: String::new(),
+            summary_provider: CleanupProvider::Instant,
+            summary_openrouter_model: default_summary_openrouter_model(),
+            summary_claude_model: default_summary_claude_model(),
+            pill_always_visible: true,
+            pill_position: None,
+            paste_last_hotkey: default_paste_last_hotkey(),
         }
     }
 }
@@ -251,7 +367,6 @@ pub struct ModelSpec {
     pub name: String,
     pub kind: ModelKind,
     pub runtime: ModelRuntime,
-    pub tagline: String,
     pub description: String,
     pub size_mb: u64,
     pub min_vram_gb: f64,
@@ -321,6 +436,12 @@ pub struct DictationEntry {
     pub is_command_mode: bool,
     #[serde(default)]
     pub wpm: u32,
+    /// Why the configured text model was not used for this entry, if it was not.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// How long the microphone took to deliver sound after the key was pressed.
+    #[serde(default)]
+    pub mic_ready_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -350,6 +471,8 @@ pub enum PillStatus {
     Transcribing,
     Cleaning,
     Done,
+    /// Neutral information, for example that a recording was discarded.
+    Notice,
     Error,
 }
 
@@ -371,6 +494,22 @@ pub struct PillPayload {
     pub hotkey: String,
     #[serde(default)]
     pub mode: PillMode,
+    #[serde(default)]
+    pub hands_free: bool,
+    /// The button that goes with the message.
+    #[serde(default)]
+    pub action: Option<PillAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PillAction {
+    /// Copy the text that could not be pasted.
+    Copy,
+    /// Transcribe the kept recording again.
+    Retry,
+    /// Take back the cancellation.
+    Undo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

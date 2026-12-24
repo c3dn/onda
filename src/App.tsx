@@ -37,6 +37,8 @@ export function App() {
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const lastUpdateCheckRef = useRef<number>(0);
+  const configChange = useRef(0);
+  const savingConfig = useRef(0);
 
   const refreshAll = useCallback(async () => {
     const [hw, cfg, mod, eng, hist, dict, snip, mics] = await Promise.all([
@@ -106,6 +108,7 @@ export function App() {
     let unDl: (() => void) | undefined;
     let unEng: (() => void) | undefined;
     let unDict: (() => void) | undefined;
+    let unConfig: (() => void) | undefined;
 
     ondaApi.onDownloadProgress((p) => {
       setDownloads((prev) => ({ ...prev, [p.id]: p }));
@@ -125,6 +128,11 @@ export function App() {
       unDict = fn;
     });
 
+    // Settings also change outside this window, for example when the bar is dragged.
+    ondaApi.onConfigChanged((cfg) => savingConfig.current === 0 && setConfig(cfg)).then((fn) => {
+      unConfig = fn;
+    });
+
     return () => {
       window.clearInterval(updateTimer);
       window.removeEventListener("focus", onVisibilityOrFocus);
@@ -132,14 +140,22 @@ export function App() {
       unDl?.();
       unEng?.();
       unDict?.();
+      unConfig?.();
     };
   }, [bootWithRetry]);
 
   const handleConfigChange = async (next: OndaConfig) => {
     setConfig(next);
     document.documentElement.setAttribute("data-theme", next.theme || "dark");
-    const saved = await ondaApi.updateConfig(next);
-    setConfig(saved);
+    // Answers to earlier changes must not overwrite a newer one.
+    const change = ++configChange.current;
+    savingConfig.current += 1;
+    try {
+      const saved = await ondaApi.updateConfig(next);
+      if (change === configChange.current) setConfig(saved);
+    } finally {
+      savingConfig.current -= 1;
+    }
     const [mod, eng] = await Promise.all([ondaApi.listModels(), ondaApi.getEngineStatus()]);
     setModels(mod);
     setEngineStatus(eng);
@@ -211,30 +227,16 @@ export function App() {
           }
         />
         <div className="flex-1 flex flex-col items-center justify-center gap-3 px-6 text-center">
-          <OndaMark size={38} />
           {bootError ? (
             <>
-              <span className="text-[13.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
-                Onda konnte nicht initialisiert werden
-              </span>
-              <span
-                className="text-[12px] max-w-[420px] font-mono-num"
-                style={{ color: "var(--ink-tertiary)" }}
-              >
-                {bootError}
-              </span>
-              <button
-                type="button"
-                onClick={() => void bootWithRetry()}
-                className="onda-btn onda-btn-primary onda-btn-sm mt-1"
-              >
-                Erneut versuchen
+              <div className="font-medium">Onda konnte nicht starten</div>
+              <p className="muted max-w-[52ch] selectable">{bootError}</p>
+              <button type="button" onClick={() => void bootWithRetry()} className="btn mt-1">
+                Noch einmal versuchen
               </button>
             </>
           ) : (
-            <span className="text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
-              Onda wird gestartet…
-            </span>
+            <OndaMark size={32} />
           )}
         </div>
       </div>
@@ -274,12 +276,14 @@ export function App() {
         onConfigChange={handleConfigChange}
         onRefreshAll={refreshAll}
         onOpenOnboarding={() => setForceOnboarding(true)}
-        updateInfo={updateInfo}
-        checkingUpdate={checkingUpdate}
-        installingUpdate={installingUpdate}
-        updateError={updateError}
-        onCheckForUpdates={handleCheckForUpdates}
-        onInstallUpdate={handleInstallUpdate}
+        update={{
+          info: updateInfo,
+          checking: checkingUpdate,
+          installing: installingUpdate,
+          error: updateError,
+          onCheck: handleCheckForUpdates,
+          onInstall: handleInstallUpdate,
+        }}
       />
       {showUpdatePopup && updateInfo && (
         <UpdatePopup

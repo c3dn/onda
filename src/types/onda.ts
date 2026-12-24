@@ -1,13 +1,41 @@
 export type GpuBackend = "cuda" | "vulkan" | "metal" | "cpu";
 export type CleanupLevel = "raw" | "light" | "polished";
 export type HotkeyMode = "smart" | "pushToTalk" | "toggle";
-export type DictationLanguage = "de-en" | "auto" | "de" | "en";
+export type DictationLanguage =
+  | "de-en"
+  | "auto"
+  | "ar"
+  | "cs"
+  | "da"
+  | "de"
+  | "el"
+  | "en"
+  | "es"
+  | "fi"
+  | "fr"
+  | "hi"
+  | "hu"
+  | "it"
+  | "ja"
+  | "ko"
+  | "nl"
+  | "no"
+  | "pl"
+  | "pt"
+  | "ro"
+  | "ru"
+  | "sv"
+  | "tr"
+  | "uk"
+  | "vi"
+  | "zh";
 export type ModelKind = "stt" | "llm";
 export type ModelRuntime = "whisper" | "llama-asr" | "llama";
-export type SttProvider = "local" | "groq";
-export type CleanupProvider = "local" | "openrouter" | "instant";
+export type SttProvider = "local" | "groq" | "openrouter";
+export type CleanupProvider = "local" | "openrouter" | "instant" | "claude" | "codex";
 export type AppTone = "default" | "casual" | "professional" | "technical";
 export type PillMode = "dictation" | "command";
+export type PillAction = "copy" | "retry" | "undo";
 export type PillStatus =
   | "hidden"
   | "idle"
@@ -15,6 +43,7 @@ export type PillStatus =
   | "transcribing"
   | "cleaning"
   | "done"
+  | "notice"
   | "error";
 
 export interface HardwareInfo {
@@ -70,6 +99,16 @@ export interface OndaConfig {
   whisperMode: boolean;
   appAwareStyles: boolean;
   appStyleRules: AppStyleRule[];
+  openrouterSttModel: string;
+  openrouterPrivate: boolean;
+  claudeModel: string;
+  codexModel: string;
+  summaryProvider: CleanupProvider;
+  summaryOpenrouterModel: string;
+  summaryClaudeModel: string;
+  pillAlwaysVisible: boolean;
+  pillPosition: [number, number] | null;
+  pasteLastHotkey: string;
 }
 
 export interface ModelSpec {
@@ -77,7 +116,6 @@ export interface ModelSpec {
   name: string;
   kind: ModelKind;
   runtime: ModelRuntime;
-  tagline: string;
   description: string;
   sizeMb: number;
   minVramGb: number;
@@ -135,6 +173,9 @@ export interface DictationEntry {
   appliedTone: AppTone;
   isCommandMode: boolean;
   wpm: number;
+  /** Why the configured text model was not used, if it was not. */
+  note?: string | null;
+  micReadyMs?: number;
 }
 
 export interface DictionaryTerm {
@@ -158,6 +199,16 @@ export interface PillPayload {
   cleanupLevel: CleanupLevel;
   hotkey: string;
   mode: PillMode;
+  handsFree: boolean;
+  action: PillAction | null;
+}
+
+/** Area of the pill window that takes clicks, in CSS pixels. */
+export interface PillHotRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface AudioLevelPayload {
@@ -178,4 +229,69 @@ export interface UpdateInfo {
   releasePageUrl: string;
   assetName: string | null;
   publishedAt: string | null;
+}
+
+export type MeetingSpeaker = "me" | "others";
+export type MeetingStatus =
+  | "recording"
+  | "transcribing"
+  | "summarizing"
+  | "ready"
+  | "interrupted";
+
+export interface MeetingSegment {
+  speaker: MeetingSpeaker;
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface MeetingNextStep {
+  task: string;
+  owner: string | null;
+  due: string | null;
+  done: boolean;
+}
+
+export interface MeetingSummary {
+  tldr: string;
+  topics: { title: string; points: string[] }[];
+  decisions: string[];
+  nextSteps: MeetingNextStep[];
+  openQuestions: string[];
+  model: string;
+}
+
+export interface Meeting {
+  id: string;
+  title: string;
+  titleIsCustom: boolean;
+  createdAt: string;
+  durationMs: number;
+  status: MeetingStatus;
+  hasSystemAudio: boolean;
+  segments: MeetingSegment[];
+  notes: string;
+  summary: MeetingSummary | null;
+  answers: { question: string; answer: string }[];
+  /** Number of passages that could not be transcribed. */
+  missing: number;
+  problem: string | null;
+  audioBytes: number;
+}
+
+export interface MeetingInfo {
+  id: string;
+  title: string;
+  createdAt: string;
+  durationMs: number;
+  status: MeetingStatus;
+  tldr: string;
+}
+
+export interface MeetingLevels {
+  id: string;
+  me: number;
+  others: number;
+  elapsedMs: number;
 }

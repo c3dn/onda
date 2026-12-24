@@ -12,7 +12,6 @@ pub struct CatalogEntry {
     pub name: &'static str,
     pub kind: ModelKind,
     pub runtime: ModelRuntime,
-    pub tagline: &'static str,
     pub description: &'static str,
     pub size_mb: u64,
     pub min_vram_gb: f64,
@@ -23,16 +22,39 @@ pub struct CatalogEntry {
 }
 
 pub const MODEL_CATALOG: &[CatalogEntry] = &[
-    // ============================================================
-    // Speech-to-Text (STT) — ordered from Flagship to Ultra-Light
-    // ============================================================
+    // Speech recognition
     CatalogEntry {
-        id: "qwen3-asr-1.7b-q8_0",
-        name: "Qwen3-ASR 1.7B (Q8 · Next-Gen Denglisch)",
+        id: "cohere-transcribe-2-q8_0",
+        name: "Cohere Transcribe 2",
         kind: ModelKind::Stt,
         runtime: ModelRuntime::LlamaAsr,
-        tagline: "Next-Gen · RTX & Apple Silicon",
-        description: "LLM-gestützte Spracherkennung (Audio-Encoder + Qwen3 1.7B). Versteht Kontext, Denglisch und moderne Fachbegriffe spürbar besser als klassisches Whisper — nativ auf CUDA 13 & Metal.",
+        description: "Genauestes und schnellstes lokales Modell in unserem Test. Kann Deutsch, Englisch, Französisch, Italienisch, Spanisch, Portugiesisch, Niederländisch, Polnisch, Griechisch, Arabisch, Vietnamesisch, Chinesisch, Japanisch und Koreanisch.",
+        size_mb: 2161,
+        min_vram_gb: 3.0,
+        filename: "cohere-transcribe-2.0-Q8_0.gguf",
+        download_url: "https://huggingface.co/ggml-org/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2.0-Q8_0.gguf",
+        companion_filename: Some("mmproj-cohere-transcribe-2.0-Q8_0.gguf"),
+        companion_download_url: Some("https://huggingface.co/ggml-org/cohere-transcribe-2.0-GGUF/resolve/main/mmproj-cohere-transcribe-2.0-Q8_0.gguf"),
+    },
+    CatalogEntry {
+        id: "cohere-transcribe-2-nano-q8_0",
+        name: "Cohere Transcribe 2 Nano",
+        kind: ModelKind::Stt,
+        runtime: ModelRuntime::LlamaAsr,
+        description: "Die kleine Ausgabe für wenig Grafikspeicher, mit denselben 14 Sprachen. Bei englischen Fachwörtern etwas ungenauer.",
+        size_mb: 451,
+        min_vram_gb: 1.3,
+        filename: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        download_url: "https://huggingface.co/ggml-org/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2.0-nano-Q8_0.gguf",
+        companion_filename: Some("mmproj-cohere-transcribe-2.0-nano-Q8_0.gguf"),
+        companion_download_url: Some("https://huggingface.co/ggml-org/cohere-transcribe-2.0-nano-GGUF/resolve/main/mmproj-cohere-transcribe-2.0-nano-Q8_0.gguf"),
+    },
+    CatalogEntry {
+        id: "qwen3-asr-1.7b-q8_0",
+        name: "Qwen3-ASR 1.7B (Q8)",
+        kind: ModelKind::Stt,
+        runtime: ModelRuntime::LlamaAsr,
+        description: "Gut bei Sätzen, die Deutsch und Englisch mischen. Langsamer als Cohere Transcribe 2.",
         size_mb: 2404,
         min_vram_gb: 4.5,
         filename: "Qwen3-ASR-1.7B-Q8_0.gguf",
@@ -42,11 +64,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "qwen3-asr-1.7b-bf16",
-        name: "Qwen3-ASR 1.7B (BF16 · Unquantisiert)",
+        name: "Qwen3-ASR 1.7B (BF16)",
         kind: ModelKind::Stt,
         runtime: ModelRuntime::LlamaAsr,
-        tagline: "Flaggschiff · 0 % Quantisierung",
-        description: "Unquantisierte BF16-Originalgewichte von Qwen3-ASR 1.7B für maximale Erkennungsgenauigkeit ohne Qualitätsverlust. Gebaut für RTX 5080/4090/5090 und Macs ab 24 GB.",
+        description: "Dasselbe Modell in voller Größe, für Grafikkarten mit viel Speicher.",
         size_mb: 4493,
         min_vram_gb: 6.5,
         filename: "Qwen3-ASR-1.7B-BF16.gguf",
@@ -56,11 +77,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "whisper-large-v3-fp16",
-        name: "Whisper Large v3 Full (FP16 · Unquantisiert)",
+        name: "Whisper Large v3 (FP16)",
         kind: ModelKind::Stt,
         runtime: ModelRuntime::Whisper,
-        tagline: "32-Layer · Volle 16-Bit-Präzision",
-        description: "Volles 32-Layer Whisper Large v3 komplett unquantisiert in FP16. Maximale Präzision bei Denglisch, Dialekten, Fachbegriffen und 99 Sprachen auf starken GPUs (RTX 5080/4080/4090).",
+        description: "Kann 99 Sprachen, auch die, die Cohere fehlen. Volle Größe.",
         size_mb: 2952,
         min_vram_gb: 5.0,
         filename: "ggml-large-v3.bin",
@@ -70,11 +90,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "whisper-large-v3-turbo-fp16",
-        name: "Whisper Large v3 Turbo (FP16 · Studio)",
+        name: "Whisper Large v3 Turbo (FP16)",
         kind: ModelKind::Stt,
         runtime: ModelRuntime::Whisper,
-        tagline: "Ultra-Schnell · Verlustfrei",
-        description: "Unquantisiertes FP16 Whisper Large v3 Turbo — blitzschnelle Transkription auf RTX Tensor Cores & Apple Metal ohne Quantisierungsverluste.",
+        description: "Schnellere Ausgabe von Whisper Large mit 99 Sprachen. Volle Größe.",
         size_mb: 1549,
         min_vram_gb: 4.0,
         filename: "ggml-large-v3-turbo.bin",
@@ -84,11 +103,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "whisper-large-v3-turbo-german-fp16",
-        name: "Whisper Large v3 Turbo Deutsch (FP16 · primeLine)",
+        name: "Whisper Large v3 Turbo Deutsch (FP16)",
         kind: ModelKind::Stt,
         runtime: ModelRuntime::Whisper,
-        tagline: "Spezialist · Reines Deutsch",
-        description: "Auf Deutsch feinjustiertes FP16-Modell (primeLine, deutlich geringere Fehlerrate bei Hochdeutsch & Zeichensetzung). Ideal für rein deutsche Texte; für starkes Denglisch lieber Qwen3-ASR oder Large v3 Full wählen.",
+        description: "Von primeLine auf Deutsch nachtrainiert. Nur sinnvoll, wenn du kaum englische Wörter benutzt.",
         size_mb: 1549,
         min_vram_gb: 4.0,
         filename: "ggml-large-v3-turbo-german.bin",
@@ -98,11 +116,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "whisper-large-v3-q5_0",
-        name: "Whisper Large v3 Full (Q5 · Denglisch Pro)",
+        name: "Whisper Large v3 (Q5)",
         kind: ModelKind::Stt,
         runtime: ModelRuntime::Whisper,
-        tagline: "32-Layer · Kompakt",
-        description: "Volles 32-Layer Whisper Large v3 in 5-Bit-Quantisierung für hohe Präzision bei Deutsch/Englisch-Mischsätzen und moderatem VRAM-Bedarf.",
+        description: "99 Sprachen mit weniger Speicherbedarf. Langsamer als die Turbo-Ausgabe.",
         size_mb: 1031,
         min_vram_gb: 3.5,
         filename: "ggml-large-v3-q5_0.bin",
@@ -112,11 +129,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "whisper-large-v3-turbo-q8_0",
-        name: "Whisper Large v3 Turbo (Q8 Studio)",
+        name: "Whisper Large v3 Turbo (Q8)",
         kind: ModelKind::Stt,
         runtime: ModelRuntime::Whisper,
-        tagline: "8-Bit · DE & EN",
-        description: "Nahezu verlustfreie 8-Bit-Quantisierung für 8-GB-GPUs und Macs mit 16 GB RAM. Hohe Geschwindigkeit und solide Fachbegriffe.",
+        description: "99 Sprachen, passt auf Grafikkarten mit 8 GB.",
         size_mb: 834,
         min_vram_gb: 3.0,
         filename: "ggml-large-v3-turbo-q8_0.bin",
@@ -129,8 +145,7 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
         name: "Whisper Large v3 Turbo (Q5)",
         kind: ModelKind::Stt,
         runtime: ModelRuntime::Whisper,
-        tagline: "Sparsam · DE & EN",
-        description: "Gute Balance aus Geschwindigkeit, geringem VRAM-Verbrauch und Genauigkeit für Laptops, kleinere GPUs oder paralleles Gaming.",
+        description: "99 Sprachen, für Laptops und kleinere Grafikkarten.",
         size_mb: 547,
         min_vram_gb: 2.0,
         filename: "ggml-large-v3-turbo-q5_0.bin",
@@ -140,11 +155,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "whisper-small-q5_1",
-        name: "Whisper Small (Q5 Ultra-Light)",
+        name: "Whisper Small (Q5)",
         kind: ModelKind::Stt,
         runtime: ModelRuntime::Whisper,
-        tagline: "Extrem kompakt",
-        description: "Sehr kleines Modell für ältere Laptops oder reine CPU-Nutzung mit minimalem RAM-Verbrauch.",
+        description: "Läuft auch ohne Grafikkarte, macht aber deutlich mehr Fehler.",
         size_mb: 181,
         min_vram_gb: 1.0,
         filename: "ggml-small-q5_1.bin",
@@ -152,16 +166,13 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
         companion_filename: None,
         companion_download_url: None,
     },
-    // ============================================================
-    // Local Cleanup & Command Mode LLMs — ordered from Flagship to Ultra-Light
-    // ============================================================
+    // Cleanup, commands and summaries
     CatalogEntry {
         id: "gemma-4-26b-a4b-it-ud-q4_k_xl",
-        name: "Gemma 4 26B-A4B MoE (UD-Q4_K_XL · Workstation)",
+        name: "Gemma 4 26B (Q4)",
         kind: ModelKind::Llm,
         runtime: ModelRuntime::Llama,
-        tagline: "26B Intelligenz · 4B Speed",
-        description: "Mixture-of-Experts-Flaggschiff mit 26B Parametern, von denen nur 4B pro Token aktiv sind — rasend schnell und sprachlich auf Top-Niveau. Für RTX 4090/5090 (24–32 GB) und Macs ab 32 GB.",
+        description: "Größtes Modell in der Liste, für Karten ab 24 GB und Macs ab 32 GB.",
         size_mb: 16223,
         min_vram_gb: 20.0,
         filename: "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
@@ -171,11 +182,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "gemma-4-12b-it-q6_k",
-        name: "Gemma 4 12B Ultra (Q6_K · 16-GB-GPU)",
+        name: "Gemma 4 12B (Q6)",
         kind: ModelKind::Llm,
         runtime: ModelRuntime::Llama,
-        tagline: "Max. Präzision · 6-Bit",
-        description: "Nahezu verlustfreie 6-Bit-Version von Gemma 4 12B. Exzellentes natürliches Deutsch, Denglisch und Command-Mode-Editing — passt auf einer RTX 5080 (16 GB) parallel zum STT-Modell ins VRAM.",
+        description: "Gemma 4 12B mit weniger Kompression. Auf 16 GB bleibt daneben nur Platz für ein Sprachmodell.",
         size_mb: 9333,
         min_vram_gb: 13.0,
         filename: "gemma-4-12b-it-Q6_K.gguf",
@@ -185,11 +195,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "qwen3-14b-q4_k_m",
-        name: "Qwen3 14B Pro (Q4_K_M · Tech & Denglisch)",
+        name: "Qwen3 14B (Q4)",
         kind: ModelKind::Llm,
         runtime: ModelRuntime::Llama,
-        tagline: "14B Dense · Fachbegriffe & Code",
-        description: "Großes 14B-Modell mit hoher Regel- und Fachbegriffstreue für komplexe technische Diktate, Code-Bezeichner und präzise Command-Mode-Umformulierungen auf 16-GB-GPUs (RTX 5080).",
+        description: "Hält sich gut an Fachbegriffe und Code-Namen. Für Karten mit 16 GB.",
         size_mb: 8585,
         min_vram_gb: 12.0,
         filename: "Qwen3-14B-Q4_K_M.gguf",
@@ -199,11 +208,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "gemma-4-12b-it-q4_k_m",
-        name: "Gemma 4 12B Studio (Q4_K_M)",
+        name: "Gemma 4 12B (Q4)",
         kind: ModelKind::Llm,
         runtime: ModelRuntime::Llama,
-        tagline: "Sweetspot 16 GB · Natürliches Deutsch",
-        description: "Sehr flüssiger, natürlicher Schreibstil für Deutsch & Denglisch mit starkem Kontextverständnis und schnellen Antwortzeiten. Perfekter Allrounder für RTX 5080/4080 (16 GB) und Macs ab 24 GB.",
+        description: "Schreibt natürliches Deutsch. Für Karten mit 16 GB und Macs ab 24 GB.",
         size_mb: 6792,
         min_vram_gb: 10.0,
         filename: "gemma-4-12b-it-Q4_K_M.gguf",
@@ -213,11 +221,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "qwen3.5-9b-q6_k",
-        name: "Qwen3.5 9B High-Precision (Q6_K)",
+        name: "Qwen3.5 9B (Q6)",
         kind: ModelKind::Llm,
         runtime: ModelRuntime::Llama,
-        tagline: "6-Bit · Strikte Grammatik",
-        description: "Qwen3.5 9B in hoher 6-Bit-Präzision. Sehr zuverlässig bei deutscher Zeichensetzung, Komposita, Denglisch-Orthografie und Command Mode mit viel VRAM-Reserve auf 16-GB-GPUs.",
+        description: "Qwen3.5 9B mit weniger Kompression.",
         size_mb: 7113,
         min_vram_gb: 10.0,
         filename: "Qwen3.5-9B-Q6_K.gguf",
@@ -227,11 +234,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "qwen3.5-9b-q4_k_m",
-        name: "Qwen3.5 9B Studio (Q4_K_M)",
+        name: "Qwen3.5 9B (Q4)",
         kind: ModelKind::Llm,
         runtime: ModelRuntime::Llama,
-        tagline: "Schnell & Stark · 12–16 GB",
-        description: "Neueste Qwen3.5-Architektur mit starkem Sprach- und Denglisch-Verständnis bei extrem niedriger Latenz. Ideal für RTX 4070 Ti/5070/5080 und 16–24-GB-Macs.",
+        description: "Für Karten ab 12 GB und Macs ab 16 GB.",
         size_mb: 5417,
         min_vram_gb: 8.0,
         filename: "Qwen3.5-9B-Q4_K_M.gguf",
@@ -241,11 +247,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "qwen3.5-4b-q4_k_m",
-        name: "Qwen3.5 4B Cleanup (Q4_K_M)",
+        name: "Qwen3.5 4B (Q4)",
         kind: ModelKind::Llm,
         runtime: ModelRuntime::Llama,
-        tagline: "Kompakt · Next-Gen 4B",
-        description: "Nachfolger von Qwen3 4B mit besserer deutscher Grammatik, Interpunktion und Selbstkorrekturen bei kompaktem Speicherbedarf (8-GB-GPUs & 16-GB-Macs).",
+        description: "Kleinstes lokales Modell, das in unserem Test alle Sätze richtig überarbeitet hat. Für Karten ab 8 GB.",
         size_mb: 2614,
         min_vram_gb: 4.5,
         filename: "Qwen3.5-4B-Q4_K_M.gguf",
@@ -255,11 +260,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "qwen3-4b-q4_k_m",
-        name: "Qwen3 4B Cleanup (Q4_K_M)",
+        name: "Qwen3 4B (Q4)",
         kind: ModelKind::Llm,
         runtime: ModelRuntime::Llama,
-        tagline: "Bewährt · Kompakt",
-        description: "Versteht deutsche Grammatik, Komposita und Selbstkorrekturen zuverlässig. Sub-Sekunden-Cleanup auf RTX & Apple Silicon.",
+        description: "Vorgänger von Qwen3.5 4B.",
         size_mb: 2381,
         min_vram_gb: 4.0,
         filename: "Qwen3-4B-Q4_K_M.gguf",
@@ -269,11 +273,10 @@ pub const MODEL_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "qwen3-1.7b-q4_k_m",
-        name: "Qwen3 1.7B Cleanup (Q4_K_M)",
+        name: "Qwen3 1.7B (Q4)",
         kind: ModelKind::Llm,
         runtime: ModelRuntime::Llama,
-        tagline: "Ultra-Schnell · Leicht",
-        description: "Extrem flottes Cleanup-Modell für 8-GB-Macs oder wenn kaum VRAM belegt werden soll (z. B. parallel beim Gaming).",
+        description: "Schnell und klein, übersieht aber oft Selbstkorrekturen. Besser ist Qwen3.5 4B oder die Überarbeitung über OpenRouter.",
         size_mb: 1056,
         min_vram_gb: 2.0,
         filename: "Qwen3-1.7B-Q4_K_M.gguf",
@@ -307,6 +310,36 @@ pub fn model_runtime(id: &str) -> Option<ModelRuntime> {
     find_catalog_entry(id).map(|e| e.runtime)
 }
 
+/// Speech models differ in how they are asked and what they answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsrFamily {
+    Whisper,
+    Qwen3,
+    Cohere,
+}
+
+pub fn asr_family(id: &str) -> AsrFamily {
+    if !is_llama_asr_model(id) {
+        AsrFamily::Whisper
+    } else if id.starts_with("cohere-") {
+        AsrFamily::Cohere
+    } else {
+        AsrFamily::Qwen3
+    }
+}
+
+/// True when every file of the model is on disk.
+pub fn is_installed(app_data_dir: &Path, id: &str) -> bool {
+    let Some(entry) = find_catalog_entry(id) else {
+        return false;
+    };
+    let dir = models_dir(app_data_dir);
+    file_bytes_if_valid(&dir.join(entry.filename)).0
+        && entry
+            .companion_filename
+            .is_none_or(|c| file_bytes_if_valid(&dir.join(c)).0)
+}
+
 pub fn is_llama_asr_model(id: &str) -> bool {
     model_runtime(id) == Some(ModelRuntime::LlamaAsr)
 }
@@ -337,7 +370,6 @@ pub fn list_models(app_data_dir: &Path, config: &OndaConfig) -> Vec<ModelSpec> {
                 name: entry.name.to_string(),
                 kind: entry.kind,
                 runtime: entry.runtime,
-                tagline: entry.tagline.to_string(),
                 description: entry.description.to_string(),
                 size_mb: entry.size_mb,
                 min_vram_gb: entry.min_vram_gb,
@@ -381,7 +413,7 @@ async fn download_file_with_progress_window(
     let part_path = dest.with_extension("part");
 
     let client = reqwest::Client::builder()
-        .user_agent("Onda/0.2.8")
+        .user_agent(concat!("Onda/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
 

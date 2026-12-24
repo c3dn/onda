@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Keyboard, X } from "lucide-react";
 import { isTauri, ondaApi } from "../lib/tauri";
+import { Hint } from "./ui";
 
 export interface HotkeyPreset {
   value: string;
@@ -18,7 +18,6 @@ export interface HotkeyRecorderProps {
   platform?: string;
   id?: string;
   ariaLabelledBy?: string;
-  className?: string;
 }
 
 export const DEFAULT_DICTATION_PRESETS: HotkeyPreset[] = [
@@ -514,7 +513,6 @@ export function HotkeyRecorder({
   platform,
   id,
   ariaLabelledBy,
-  className = "",
 }: HotkeyRecorderProps) {
   const [isRecording, setIsRecording] = useState(false);
   const [liveTokens, setLiveTokens] = useState<string[]>([]);
@@ -564,24 +562,20 @@ export function HotkeyRecorder({
   const commitCandidate = useCallback(
     (candidate: string) => {
       if (nonWindows && isWindowsOnlyHotkey(candidate)) {
-        setError(
-          "Auf macOS/Linux ist eine Kombination mit normaler Taste nötig (z. B. Alt + Space).",
-        );
-        stopRecording("Hotkey auf dieser Plattform nicht unterstützt.");
+        setError("Hier geht nur eine Kombination mit einer normalen Taste, etwa Alt + Space.");
+        stopRecording("Diese Taste geht hier nicht.");
         return;
       }
 
       if (conflictHotkey && hotkeysMatch(candidate, conflictHotkey)) {
-        const target = conflictLabel || "einen anderen Hotkey";
-        setError(
-          `Bereits durch ${target} belegt – bitte eine andere Taste wählen.`,
-        );
-        stopRecording(`Konflikt mit ${target}.`);
+        const target = conflictLabel || "eine andere Taste";
+        setError(`Schon belegt durch ${target}.`);
+        stopRecording(`Schon belegt durch ${target}.`);
         return;
       }
 
       setError(null);
-      stopRecording(`Hotkey gespeichert: ${formatHotkeyLabel(candidate, platform)}.`);
+      stopRecording(`Gespeichert: ${formatHotkeyLabel(candidate, platform)}.`);
       onChange(candidate);
     },
     [conflictHotkey, conflictLabel, nonWindows, onChange, platform, stopRecording],
@@ -593,9 +587,7 @@ export function HotkeyRecorder({
     resetGestureRefs();
     setHotkeysPaused(true);
     setIsRecording(true);
-    setAnnouncement(
-      "Hotkey-Aufnahme aktiv. Taste oder Kombination drücken, Escape bricht ab.",
-    );
+    setAnnouncement("Drücke die neue Taste oder Kombination. Escape bricht ab.");
   }, [disabled, resetGestureRefs, setHotkeysPaused]);
 
   // Cancel recording if disabled changes to true
@@ -667,9 +659,7 @@ export function HotkeyRecorder({
         !isFunctionKeyToken(primary) &&
         !BARE_ALLOWED_NON_MODIFIER_KEYS.has(primary)
       ) {
-        setError(
-          "Schreib- und Steuertasten benötigen einen Modifier (z. B. Strg oder Alt).",
-        );
+        setError("Diese Taste geht nur zusammen mit Strg, Alt, Shift oder Win.");
         return;
       }
 
@@ -762,14 +752,11 @@ export function HotkeyRecorder({
       stopRecording();
     }
     if (conflictHotkey && hotkeysMatch(presetValue, conflictHotkey)) {
-      const target = conflictLabel || "einen anderen Hotkey";
-      setError(`Bereits durch ${target} belegt – bitte eine andere Taste wählen.`);
+      setError(`Schon belegt durch ${conflictLabel || "eine andere Taste"}.`);
       return;
     }
     setError(null);
-    setAnnouncement(
-      `Hotkey gewählt: ${formatHotkeyLabel(presetValue, platform)}.`,
-    );
+    setAnnouncement(`Gespeichert: ${formatHotkeyLabel(presetValue, platform)}.`);
     onChange(presetValue);
   };
 
@@ -778,183 +765,74 @@ export function HotkeyRecorder({
     [value, platform],
   );
 
+  const shown = isRecording ? liveTokens : formattedParts;
+
   return (
-    <div className={`flex flex-col gap-2 ${className}`.trim()}>
-      {/* Screen-reader live region for recording transitions */}
+    <div className="flex flex-col gap-2.5">
       <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {announcement}
       </span>
 
-      {/* Row 1: Recessed Display Cavity + Action Trigger */}
-      <div className="flex flex-wrap items-center gap-2">
-        <div
-          role="status"
-          aria-live="polite"
-          title={value || undefined}
-          onClick={!isRecording && !disabled ? startRecording : undefined}
-          className={`onda-well-sm h-8 px-2.5 inline-flex items-center gap-1.5 min-w-[172px] transition-[background-color,border-color] duration-150 ${
-            disabled
-              ? "opacity-50 cursor-not-allowed"
-              : !isRecording
-                ? "cursor-pointer"
-                : ""
-          }`}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          id={id}
+          aria-labelledby={ariaLabelledBy}
+          disabled={disabled}
+          onClick={() => {
+            if (!isRecording) return startRecording();
+            setError(null);
+            stopRecording("Abgebrochen.");
+          }}
+          className="field inline-flex items-center gap-1 cursor-pointer"
           style={{
-            borderRadius: "var(--radius-md)",
-            borderColor: isRecording
-              ? "var(--accent)"
-              : disabled
-                ? "var(--border-hairline)"
-                : "var(--border-subtle)",
-            background: isRecording ? "var(--accent-soft)" : undefined,
+            width: "auto",
+            minWidth: 190,
+            borderColor: isRecording ? "var(--ink-primary)" : undefined,
           }}
         >
-          {isRecording ? (
-            <>
-              <span
-                className="onda-led onda-led-accent live-dot-pulse"
-                aria-hidden="true"
-              />
-              {liveTokens.length > 0 ? (
-                <span className="inline-flex items-center gap-1">
-                  {liveTokens.map((token, idx) => (
-                    <span key={`${token}-${idx}`} className="inline-flex items-center gap-1">
-                      {idx > 0 && (
-                        <span
-                          className="text-[11px] text-[var(--ink-tertiary)]"
-                          aria-hidden="true"
-                        >
-                          +
-                        </span>
-                      )}
-                      <kbd className="onda-kbd-accent">{token}</kbd>
-                    </span>
-                  ))}
-                  <span
-                    className="text-[11px] text-[var(--ink-tertiary)]"
-                    aria-hidden="true"
-                  >
-                    + …
-                  </span>
-                </span>
-              ) : (
-                <span className="text-[12px] text-[var(--ink-secondary)]">
-                  Taste drücken… (Esc)
-                </span>
-              )}
-            </>
-          ) : formattedParts.length > 0 ? (
-            <span className="inline-flex items-center gap-1">
-              {formattedParts.map((part, idx) => (
-                <span key={`${part}-${idx}`} className="inline-flex items-center gap-1">
-                  {idx > 0 && (
-                    <span
-                      className="text-[11px] text-[var(--ink-tertiary)]"
-                      aria-hidden="true"
-                    >
-                      +
-                    </span>
-                  )}
-                  <kbd className="onda-kbd">{part}</kbd>
-                </span>
-              ))}
-            </span>
-          ) : (
-            <span className="text-[12px] text-[var(--ink-tertiary)]">
-              Nicht belegt
-            </span>
+          {shown.map((part) => (
+            <kbd key={part} className="key">
+              {part}
+            </kbd>
+          ))}
+          {shown.length === 0 && (
+            <span className="muted">{isRecording ? "Taste drücken" : "Nicht belegt"}</span>
           )}
-        </div>
-
-        {isRecording ? (
-          <button
-            type="button"
-            id={id}
-            aria-labelledby={ariaLabelledBy}
-            onClick={() => {
-              setError(null);
-              stopRecording("Hotkey-Aufnahme abgebrochen.");
-            }}
-            className="onda-btn onda-btn-ghost onda-btn-sm"
-          >
-            <X size={13} strokeWidth={1.75} aria-hidden="true" />
-            <span>Abbrechen</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            id={id}
-            aria-labelledby={ariaLabelledBy}
-            disabled={disabled}
-            onClick={startRecording}
-            className="onda-btn onda-btn-secondary onda-btn-sm"
-          >
-            <Keyboard size={13} strokeWidth={1.75} aria-hidden="true" />
-            <span>Taste aufnehmen</span>
-          </button>
-        )}
+        </button>
+        <span className="quiet text-[13px]">
+          {isRecording ? "Esc bricht ab" : "Klicken und neue Tasten drücken"}
+        </span>
       </div>
 
-      {/* Row 2: 1-Click Architectural Quick Presets (4px radius, zero pills) */}
       {resolvedPresets.length > 0 && (
-        <div
-          className="flex flex-wrap items-center gap-1.5"
-          role="group"
-          aria-label="Schnellauswahl Hotkeys"
-        >
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Vorschläge">
           {resolvedPresets.map((preset) => {
             const active = hotkeysMatch(value, preset.value);
-            const isConflict =
-              Boolean(conflictHotkey) &&
-              hotkeysMatch(preset.value, conflictHotkey);
-            const displayLabel =
-              preset.label ?? formatHotkeyLabel(preset.value, platform);
-
+            const taken = Boolean(conflictHotkey) && hotkeysMatch(preset.value, conflictHotkey);
             return (
               <button
                 key={preset.value}
                 type="button"
-                disabled={disabled || isConflict}
+                disabled={disabled || taken}
                 aria-pressed={active}
-                data-active={active ? "true" : "false"}
-                title={
-                  isConflict
-                    ? `Bereits durch ${conflictLabel || "anderen Hotkey"} belegt`
-                    : preset.hint || preset.value
-                }
+                title={taken ? `Schon belegt durch ${conflictLabel || "eine andere Taste"}` : undefined}
                 onClick={() => handlePresetClick(preset.value)}
-                className="onda-preset-chip"
+                className={`btn btn-small ${active ? "" : "btn-quiet"}`}
               >
-                {displayLabel}
+                {preset.label ?? formatHotkeyLabel(preset.value, platform)}
               </button>
             );
           })}
         </div>
       )}
 
-      {/* Non-Windows platform hint while recording */}
       {isRecording && nonWindows && (
-        <p className="m-0 text-[11.5px] text-[var(--ink-tertiary)]">
-          Auf macOS/Linux sind Kombinationen mit Modifier erforderlich (z. B. Alt + Space).
+        <p className="quiet text-[13px]">
+          Hier geht nur eine Kombination mit Strg, Alt, Shift oder ⌘, zum Beispiel Alt + Space.
         </p>
       )}
-
-      {/* Inline conflict / validation alert */}
-      {error && (
-        <div
-          role="alert"
-          className="onda-callout onda-callout-live inline-flex items-center gap-2 text-[12px] leading-[1.4] text-[var(--signal-live)]"
-          style={{ padding: "7px 10px", borderRadius: "var(--radius-md)" }}
-        >
-          <AlertTriangle
-            size={13}
-            strokeWidth={1.75}
-            className="shrink-0"
-            aria-hidden="true"
-          />
-          <span>{error}</span>
-        </div>
-      )}
+      {error && <Hint tone="error">{error}</Hint>}
     </div>
   );
 }

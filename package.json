@@ -2,7 +2,7 @@
   "name": "onda",
   "version": "0.2.8",
   "private": true,
-  "description": "Local, zero-cloud voice-to-text dictation with AI cleanup for Windows and macOS",
+  "description": "Voice dictation and meeting notes for Windows and macOS",
   "type": "module",
   "scripts": {
     "dev": "vite",
