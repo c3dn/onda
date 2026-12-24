@@ -1,3 +1,4 @@
+use crate::children;
 use crate::models::{
     asr_family, companion_model_path, download_file_with_progress, find_catalog_entry,
     is_installed, is_llama_asr_model, model_path, AsrFamily,
@@ -18,6 +19,19 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+/// Creation flags of a model server. While somebody waits for a dictation, it goes before other
+/// programs: with a graphics card it needs the processor only for moments, but when a build or a
+/// game keeps every core busy, waiting for those moments takes longer than the recognition.
+/// Without a graphics card it would take all cores for itself, so there it queues like the rest.
+#[cfg(target_os = "windows")]
+fn server_flags(config: &OndaConfig, for_dictation: bool) -> u32 {
+    if for_dictation && config.gpu_backend != GpuBackend::Cpu {
+        CREATE_NO_WINDOW | children::ABOVE_NORMAL_PRIORITY
+    } else {
+        CREATE_NO_WINDOW
+    }
+}
 
 // Debug builds use their own ports, so developing never talks to the installed app's servers.
 pub const WHISPER_PORT: u16 = if cfg!(debug_assertions) { 48220 } else { 48120 };
@@ -84,6 +98,8 @@ pub struct EngineManager {
     starting_llm: tokio::sync::Mutex<()>,
     /// Build number of the installed llama-server, keyed by path and modification time.
     llama_build: Mutex<Option<(PathBuf, std::time::SystemTime, u32)>>,
+    /// Servers an earlier Onda left behind are ended once, before the first new one starts.
+    swept: tokio::sync::OnceCell<()>,
 }
 
 impl EngineManager {
@@ -99,7 +115,23 @@ impl EngineManager {
             starting_stt: tokio::sync::Mutex::new(()),
             starting_llm: tokio::sync::Mutex::new(()),
             llama_build: Mutex::new(None),
+            swept: tokio::sync::OnceCell::new(),
         }
+    }
+
+    async fn sweep_orphans(&self, app: &AppHandle) {
+        self.swept
+            .get_or_init(|| async {
+                let mut dirs = vec![self.engines_dir()];
+                dirs.extend(app.path().resource_dir().ok());
+                let ended = tokio::task::spawn_blocking(move || children::stop_orphans(&dirs))
+                    .await
+                    .unwrap_or(0);
+                if ended > 0 {
+                    eprintln!("[onda-engine] ended {ended} leftover servers");
+                }
+            })
+            .await;
     }
 
     pub fn touch_activity(&self) {
@@ -355,6 +387,7 @@ impl EngineManager {
         config: &OndaConfig,
     ) -> Result<(), String> {
         let _guard = self.starting_stt.lock().await;
+        self.sweep_orphans(app).await;
         // Local speech recognition only runs when it is used; otherwise the VRAM is freed.
         if config.stt_provider == SttProvider::Local {
             let name = find_catalog_entry(&config.selected_stt_model)
@@ -385,7 +418,7 @@ impl EngineManager {
                             if needs_restart {
                                 self.stop_whisper();
                                 self.spawn_llama_asr(&bin, &m_path, &mmproj_path, config)?;
-                                wait_for_health(WHISPER_PORT, Duration::from_secs(60)).await?;
+                                wait_for_server(&self.whisper_child, WHISPER_PORT, Duration::from_secs(60)).await?;
                                 warmup_llama_asr(app).await;
                                 *self.active_whisper_model.lock().unwrap() =
                                     Some(config.selected_stt_model.clone());
@@ -420,7 +453,7 @@ impl EngineManager {
 
                         self.stop_whisper();
                         self.spawn_whisper(&bin, &m_path, config)?;
-                        wait_for_health(WHISPER_PORT, Duration::from_secs(45)).await?;
+                        wait_for_server(&self.whisper_child, WHISPER_PORT, Duration::from_secs(45)).await?;
                         warmup_whisper(app).await;
                         *self.active_whisper_model.lock().unwrap() =
                             Some(config.selected_stt_model.clone());
@@ -439,6 +472,7 @@ impl EngineManager {
         config: &OndaConfig,
     ) -> Result<(), String> {
         let _guard = self.starting_llm.lock().await;
+        self.sweep_orphans(app).await;
         // The local text model only runs while it is used for cleanup.
         if config.cleanup_provider == CleanupProvider::Local && config.enable_ai_cleanup {
             if let (Some(bin), Some(m_path)) = (
@@ -453,7 +487,7 @@ impl EngineManager {
                     if needs_restart {
                         self.stop_llama();
                         self.spawn_llama(&bin, &m_path, config)?;
-                        wait_for_health(LLAMA_PORT, Duration::from_secs(60)).await?;
+                        wait_for_server(&self.llama_child, LLAMA_PORT, Duration::from_secs(60)).await?;
                         warmup_llama().await;
                         *self.active_llama_model.lock().unwrap() =
                             Some(config.selected_llm_model.clone());
@@ -502,11 +536,12 @@ impl EngineManager {
         }
 
         #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(server_flags(config, true));
 
         let child = cmd
             .spawn()
             .map_err(|e| format!("whisper-server konnte nicht gestartet werden: {}", e))?;
+        children::tie_to_app(&child);
         *self.whisper_child.lock().unwrap() = Some(child);
         Ok(())
     }
@@ -557,11 +592,12 @@ impl EngineManager {
         ensure_unix_executable(bin);
 
         #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(server_flags(config, true));
 
         let child = cmd
             .spawn()
             .map_err(|e| format!("Spracherkennungs-Server konnte nicht gestartet werden: {}", e))?;
+        children::tie_to_app(&child);
         *self.whisper_child.lock().unwrap() = Some(child);
         Ok(())
     }
@@ -639,10 +675,13 @@ impl EngineManager {
         ensure_unix_executable(bin);
 
         #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(server_flags(config, port == LLAMA_PORT));
 
-        cmd.spawn()
-            .map_err(|e| format!("llama-server konnte nicht gestartet werden: {}", e))
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("llama-server konnte nicht gestartet werden: {}", e))?;
+        children::tie_to_app(&child);
+        Ok(child)
     }
 
     pub fn stop_whisper(&self) {
@@ -692,6 +731,23 @@ fn is_child_alive(slot: &Mutex<Option<Child>>) -> bool {
         }
     } else {
         false
+    }
+}
+
+/// Waits until the server in `slot` answers. Gives up at once when that process has ended:
+/// otherwise some other program on the port could pass for it.
+async fn wait_for_server(
+    slot: &Mutex<Option<Child>>,
+    port: u16,
+    timeout: Duration,
+) -> Result<(), String> {
+    tokio::select! {
+        ready = wait_for_health(port, timeout) => ready,
+        _ = async {
+            while is_child_alive(slot) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        } => Err("Der lokale Server hat sich beim Start beendet. Reicht der Grafikspeicher?".to_string()),
     }
 }
 

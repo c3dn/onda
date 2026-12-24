@@ -7,6 +7,7 @@ import type {
   Meeting,
   MeetingInfo,
   MeetingLevels,
+  MeetingLive,
   MeetingSegment,
   MeetingSpeaker,
   MeetingStatus,
@@ -359,11 +360,7 @@ function MeetingView({
           />
           {notesField}
           <Block title="Mitschrift">
-            <Transcript
-              segments={meeting.segments}
-              live
-              empty="Sobald jemand spricht, erscheint der Text hier, mit ein paar Sekunden Abstand."
-            />
+            <LiveTranscript meeting={meeting} />
           </Block>
         </div>
       ) : (
@@ -520,12 +517,53 @@ function Level({ label, value }: { label: string; value: number }) {
   );
 }
 
+/** The transcript of a running meeting, with the sentences that are still being spoken. */
+function LiveTranscript({ meeting }: { meeting: Meeting }) {
+  const [drafts, setDrafts] = useState<MeetingLive[]>([]);
+  const { id, segments } = meeting;
+
+  useEffect(() => {
+    setDrafts([]);
+    const unlisten = ondaApi.onMeetingLive((l) => {
+      if (l.id !== id) return;
+      setDrafts((current) => {
+        const others = current.filter((d) => d.speaker !== l.speaker);
+        return l.text ? [...others, l].sort((a, b) => a.startMs - b.startMs) : others;
+      });
+    });
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [id]);
+
+  // The finished passage arrives a moment before its draft is taken back.
+  const open = useMemo(
+    () =>
+      drafts.filter(
+        (d) => !segments.some((s) => s.speaker === d.speaker && s.startMs >= d.startMs),
+      ),
+    [drafts, segments],
+  );
+  return (
+    <Transcript
+      segments={segments}
+      drafts={open}
+      live
+      empty="Sobald jemand spricht, erscheint der Text hier."
+    />
+  );
+}
+
+const NO_DRAFTS: MeetingLive[] = [];
+
 function Transcript({
   segments,
+  drafts = NO_DRAFTS,
   live = false,
   empty,
 }: {
   segments: MeetingSegment[];
+  drafts?: MeetingLive[];
   live?: boolean;
   empty: string;
 }) {
@@ -536,9 +574,9 @@ function Transcript({
   useEffect(() => {
     const el = box.current;
     if (live && el && follow.current) el.scrollTop = el.scrollHeight;
-  }, [lines, live]);
+  }, [lines, drafts, live]);
 
-  if (lines.length === 0) {
+  if (lines.length === 0 && drafts.length === 0) {
     return <p className="muted">{empty}</p>;
   }
   return (
@@ -559,6 +597,17 @@ function Transcript({
             <div className="quiet numbers">{formatClock(s.startMs)}</div>
           </div>
           <p className="reading">{s.text}</p>
+        </div>
+      ))}
+      {drafts.map((d) => (
+        <div key={`draft-${d.speaker}`} className="grid grid-cols-[72px_1fr] gap-3">
+          <div className="text-[13px] pt-[2px]">
+            <div className={d.speaker === "me" ? "font-medium" : "muted"}>
+              {SPEAKER_NAMES[d.speaker]}
+            </div>
+            <div className="quiet numbers">{formatClock(d.startMs)}</div>
+          </div>
+          <p className="reading muted">{d.text}</p>
         </div>
       ))}
     </div>

@@ -10,6 +10,7 @@ import type {
   Meeting,
   MeetingInfo,
   MeetingLevels,
+  MeetingLive,
   ModelSpec,
   OndaConfig,
   PillAction,
@@ -109,6 +110,8 @@ export const ondaApi = {
     listen<OndaConfig>("onda://config-changed", (e) => cb(e.payload)),
   onMeeting: (cb: (m: Meeting) => void): Promise<UnlistenFn> =>
     listen<Meeting>("onda://meeting", (e) => cb(e.payload)),
+  onMeetingLive: (cb: (l: MeetingLive) => void): Promise<UnlistenFn> =>
+    listen<MeetingLive>("onda://meeting-live", (e) => cb(e.payload)),
   onMeetingLevel: (cb: (l: MeetingLevels) => void): Promise<UnlistenFn> =>
     listen<MeetingLevels>("onda://meeting-level", (e) => cb(e.payload)),
   onAudioLevel: (cb: (a: AudioLevelPayload) => void): Promise<UnlistenFn> =>

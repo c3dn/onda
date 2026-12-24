@@ -52,6 +52,11 @@ const DENGLISCH_SEED_GENERAL: &str =
 const STT_PROMPT_MAX_CHARS: usize = 580;
 const STT_DICT_MAX_CHARS: usize = 220;
 const STT_CTX_MAX_CHARS: usize = 200;
+/// With less sound than this, Whisper would rather repeat its prompt than listen.
+const STT_PROMPT_MIN_S: f32 = 1.0;
+/// Below this only the user's own terms are passed on. Whole sentences in the prompt outweigh a few
+/// spoken words: in tests the first word went missing.
+const STT_PROMPT_FULL_S: f32 = 4.0;
 
 fn effective_groq_stt_model(config: &OndaConfig) -> String {
     let trimmed = config.groq_stt_model.trim();
@@ -223,6 +228,43 @@ fn utf8_tail_at_word_boundary(text: &str, max_chars: usize) -> String {
         .to_string()
 }
 
+/// The prompt for a recording of `seconds`: the shorter it is, the less Whisper is told.
+fn stt_prompt_for(
+    seconds: f32,
+    language: DictationLanguage,
+    tone: AppTone,
+    dictionary: &[DictionaryTerm],
+    prior_context: Option<&str>,
+) -> Option<String> {
+    if seconds < STT_PROMPT_MIN_S {
+        None
+    } else if seconds < STT_PROMPT_FULL_S {
+        dictionary_sentence(dictionary)
+    } else {
+        build_stt_prompt(language, tone, dictionary, prior_context)
+    }
+}
+
+/// Length of a recording made by `dsp::encode_wav_16k`: 16-bit mono behind a 44 byte header.
+fn wav_seconds(wav: &[u8]) -> f32 {
+    wav.len().saturating_sub(44) as f32 / (crate::dsp::STT_RATE * 2) as f32
+}
+
+/// The words of a text, for comparing two texts.
+pub fn lower_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// True when the transcript only repeats a passage of the prompt.
+fn echoes_prompt(text: &str, prompt: &str) -> bool {
+    let said = lower_words(text);
+    said.len() >= 2 && lower_words(prompt).windows(said.len()).any(|w| w == said)
+}
+
 fn build_stt_prompt(
     language: DictationLanguage,
     tone: AppTone,
@@ -239,7 +281,31 @@ fn build_stt_prompt(
         parts.push(denglisch_seed_sentence(tone).to_string());
     }
 
-    // 2. Dictionary terms (newest first, capped at ~220 chars on term boundaries)
+    // 2. Dictionary terms
+    parts.extend(dictionary_sentence(dictionary));
+
+    // 3. Recent context tail placed LAST (highest attention in Whisper's right-most 224-token window)
+    if let Some(ctx) = ctx_trimmed {
+        let tail = utf8_tail_at_word_boundary(ctx, STT_CTX_MAX_CHARS);
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+
+    let joined = parts.join(" ");
+    if joined.chars().count() <= STT_PROMPT_MAX_CHARS {
+        Some(joined)
+    } else {
+        Some(utf8_tail_at_word_boundary(&joined, STT_PROMPT_MAX_CHARS))
+    }
+}
+
+/// The user's terms, newest first, capped at about 220 characters on term boundaries.
+fn dictionary_sentence(dictionary: &[DictionaryTerm]) -> Option<String> {
     if !dictionary.is_empty() {
         let prefix = "Begriffe: ";
         let mut dict_buf = String::from(prefix);
@@ -278,28 +344,10 @@ fn build_stt_prompt(
 
         if added > 0 {
             dict_buf.push('.');
-            parts.push(dict_buf);
+            return Some(dict_buf);
         }
     }
-
-    // 3. Recent context tail placed LAST (highest attention in Whisper's right-most 224-token window)
-    if let Some(ctx) = ctx_trimmed {
-        let tail = utf8_tail_at_word_boundary(ctx, STT_CTX_MAX_CHARS);
-        if !tail.is_empty() {
-            parts.push(tail);
-        }
-    }
-
-    if parts.is_empty() {
-        return None;
-    }
-
-    let joined = parts.join(" ");
-    if joined.chars().count() <= STT_PROMPT_MAX_CHARS {
-        Some(joined)
-    } else {
-        Some(utf8_tail_at_word_boundary(&joined, STT_PROMPT_MAX_CHARS))
-    }
+    None
 }
 
 async fn transcribe_local_whisper(
@@ -311,6 +359,28 @@ async fn transcribe_local_whisper(
     is_streaming_chunk: bool,
 ) -> Result<(String, u64), String> {
     let started = Instant::now();
+    let prompt = stt_prompt_for(
+        wav_seconds(&wav_bytes),
+        config.language,
+        tone,
+        dictionary,
+        prior_context,
+    );
+    let mut text =
+        ask_local_whisper(&wav_bytes, config, prompt.as_deref(), is_streaming_chunk).await?;
+    if prompt.is_some_and(|p| echoes_prompt(&text, &p)) {
+        // Either the model copied its hint, or the user really said this. Without it, it must listen.
+        text = ask_local_whisper(&wav_bytes, config, None, is_streaming_chunk).await?;
+    }
+    Ok((text, started.elapsed().as_millis() as u64))
+}
+
+async fn ask_local_whisper(
+    wav_bytes: &[u8],
+    config: &OndaConfig,
+    prompt: Option<&str>,
+    is_streaming_chunk: bool,
+) -> Result<String, String> {
     let client = shared_http_client();
 
     let lang = local_whisper_language(config.language);
@@ -319,7 +389,7 @@ async fn transcribe_local_whisper(
     let mut form = multipart::Form::new()
         .part(
             "file",
-            multipart::Part::bytes(wav_bytes)
+            multipart::Part::bytes(wav_bytes.to_vec())
                 .file_name("dictation.wav")
                 .mime_str("audio/wav")
                 .map_err(|e| e.to_string())?,
@@ -335,8 +405,8 @@ async fn transcribe_local_whisper(
         .text("response_format", "json")
         .text("language", lang.to_string());
 
-    if let Some(prompt) = build_stt_prompt(config.language, tone, dictionary, prior_context) {
-        form = form.text("prompt", prompt);
+    if let Some(prompt) = prompt {
+        form = form.text("prompt", prompt.to_string());
     }
 
     let url = format!("http://127.0.0.1:{}/inference", WHISPER_PORT);
@@ -357,8 +427,7 @@ async fn transcribe_local_whisper(
         .await
         .map_err(|e| format!("Ungültige Whisper-Antwort: {}", e))?;
 
-    let cleaned = sanitize_whisper_text(&body.text);
-    Ok((cleaned, started.elapsed().as_millis() as u64))
+    Ok(sanitize_whisper_text(&body.text))
 }
 
 fn build_llama_asr_context(dictionary: &[DictionaryTerm], prior_context: Option<&str>) -> String {
@@ -451,6 +520,13 @@ async fn transcribe_groq_whisper(
     let started = Instant::now();
     let client = shared_http_client();
     let groq_model = effective_groq_stt_model(config);
+    let prompt = stt_prompt_for(
+        wav_seconds(&wav_bytes),
+        config.language,
+        tone,
+        dictionary,
+        prior_context,
+    );
 
     let mut form = multipart::Form::new()
         .part(
@@ -468,7 +544,7 @@ async fn transcribe_groq_whisper(
         form = form.text("language", lang);
     }
 
-    if let Some(prompt) = build_stt_prompt(config.language, tone, dictionary, prior_context) {
+    if let Some(prompt) = prompt {
         form = form.text("prompt", prompt);
     }
 
@@ -750,6 +826,10 @@ pub async fn cleanup_transcript(
             if let Err(reason) = check_cleanup(raw_text, &text, config.cleanup_level) {
                 return fallback(reason.to_string());
             }
+            if loses_words(raw_text, &text, config.cleanup_level) {
+                // Nothing is wrong that the user could fix, and their words are all there.
+                return run_instant_cleanup(raw_text, dictionary);
+            }
             CleanupOutcome {
                 text: apply_dictionary_casing(&text, dictionary),
                 ms: reply.ms,
@@ -836,6 +916,67 @@ fn check_cleanup(raw: &str, cleaned: &str, level: CleanupLevel) -> Result<(), &'
         }
     }
     Ok(())
+}
+
+/// Words a cleanup may drop without asking.
+const DROPPABLE: &[&str] = &[
+    "äh", "ähm", "ähem", "öh", "öhm", "hm", "hmm", "mhm", "uh", "uhm", "um", "erm", "ah", "also",
+    "halt", "ja", "na", "naja", "genau", "ok", "okay", "so", "mal", "eben", "eigentlich", "quasi",
+    "sozusagen", "und", "dann", "like", "well",
+];
+
+/// Phrases that announce a correction. What was said before them may go.
+const CORRECTIONS: &[&str] = &[
+    "nee", "ne", "nein", "quatsch", "sorry", "korrektur", "warte", "vielmehr", "falsch",
+    "stimmt nicht", "besser gesagt", "ich meine", "doch nicht", "no wait", "i mean", "actually",
+    "scratch that",
+];
+
+/// True when a cleanup left out more than filler words.
+///
+/// Small models like to shorten: "Gib mir den Login bitte." came back as "Login". In a real history
+/// that happened to almost every second text such a model had changed.
+fn loses_words(raw: &str, cleaned: &str, level: CleanupLevel) -> bool {
+    let result = lower_words(cleaned);
+    let run_together = result.concat();
+    let stem = |w: &str| w.chars().take(4).collect::<String>();
+    let stems: std::collections::HashSet<String> = result
+        .iter()
+        .filter(|w| w.chars().count() >= 4)
+        .map(|w| stem(w))
+        .collect();
+    let mut left = std::collections::HashMap::<&str, usize>::new();
+    for w in &result {
+        *left.entry(w).or_default() += 1;
+    }
+
+    let mut spoken = lower_words(raw);
+    let corrects = {
+        let all = format!(" {} ", spoken.join(" "));
+        CORRECTIONS.iter().any(|c| all.contains(&format!(" {c} ")))
+    };
+    spoken.dedup();
+    spoken.retain(|w| !DROPPABLE.contains(&w.as_str()));
+
+    let mut lost = 0;
+    for (i, w) in spoken.iter().enumerate() {
+        if let Some(n) = left.get_mut(w.as_str()).filter(|n| **n > 0) {
+            *n -= 1;
+            continue;
+        }
+        // Corrected endings, and words that are now written as one ("Log In", "Login").
+        let length = w.chars().count();
+        let joined_before = i > 0 && run_together.contains(&format!("{}{w}", spoken[i - 1]));
+        let respelled = (length >= 4 && stems.contains(&stem(w)))
+            || (length >= 3 && run_together.contains(w.as_str()))
+            || joined_before;
+        if !respelled {
+            lost += 1;
+        }
+    }
+    let share = if corrects || level == CleanupLevel::Polished { 0.4 } else { 0.1 };
+    let allowed = (spoken.len() as f32 * share) as usize;
+    lost > allowed.max(usize::from(spoken.len() >= 8))
 }
 
 /// Executes Onda Command Mode: transforms `selected_text` according to the spoken `instruction`.
@@ -1669,8 +1810,48 @@ fn normalize_for_echo_check(text: &str) -> String {
         .to_lowercase()
 }
 
+/// Credits from the subtitles Whisper was trained on. It writes them when it hears nothing.
+const SUBTITLE_CREDITS: &[&str] = &[
+    "Subtitles by the Amara.org community",
+    "Untertitel der Amara.org-Community",
+    "Untertitel der Amara.org Community",
+    "Untertitel von Stephanie Geiges",
+    "Untertitelung des ZDF für funk, 2017",
+    "Untertitelung des ZDF, 2020",
+    "Untertitelung aufgrund der Amara.org-Community",
+    "Untertitel im Auftrag des ZDF für funk, 2017",
+    "Copyright Untertitelung",
+    "Copyright WDR 2021",
+    "Thanks for watching!",
+];
+
+/// Removes a credit that is the whole text or was added to its end.
+fn strip_subtitle_credit(text: &str) -> &str {
+    let bare = |s: &str| {
+        s.trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+            .to_lowercase()
+    };
+    let s = text.trim();
+    for credit in SUBTITLE_CREDITS {
+        // Sentence ends are the only places where a credit can begin.
+        let starts = std::iter::once(0).chain(
+            s.char_indices()
+                .filter(|(i, c)| *i > 0 && c.is_whitespace() && {
+                    s[..*i].ends_with(['.', '!', '?', ',', '…'])
+                })
+                .map(|(i, c)| i + c.len_utf8()),
+        );
+        for start in starts {
+            if bare(&s[start..]) == bare(credit) {
+                return s[..start].trim_end();
+            }
+        }
+    }
+    s
+}
+
 fn sanitize_whisper_text(text: &str) -> String {
-    let mut s = text.trim().to_string();
+    let mut s = strip_subtitle_credit(text).to_string();
     for artifact in [
         "[BLANK_AUDIO]",
         "[Musik]",
@@ -1687,8 +1868,6 @@ fn sanitize_whisper_text(text: &str) -> String {
         "(Lachen)",
         "[Laughter]",
         "(Laughter)",
-        "Untertitel der Amara.org-Community",
-        "Untertitel der Amara.org Community",
         "Vielen Dank fürs Zuschauen!",
         "Vielen Dank fürs Zuschauen.",
         "Vielen Dank fürs Zuschauen",
@@ -1955,6 +2134,79 @@ mod tests {
             assert!(check_cleanup(raw, bad, CleanupLevel::Light).is_err(), "{raw}");
         }
         assert!(check_cleanup("hallo zusammen wie geht es", "", CleanupLevel::Light).is_err());
+    }
+
+    #[test]
+    fn cleanup_that_drops_words_is_noticed() {
+        // All of these were returned by Qwen3 1.7B.
+        for (raw, bad) in [
+            ("Gib mir den Login bitte.", "Login"),
+            ("Ich habe Blender 5.", "Blender 5."),
+            ("Hast du das alles im Wiki dokumentiert?", "Das alles im Wiki dokumentiert."),
+            (
+                "Deswegen schreiben wir jetzt erstmal gemeinsam ein Konzept.",
+                "Sie schreiben jetzt erstmal gemeinsam ein Konzept.",
+            ),
+            (
+                "Kannst du mir bitte den Link zeigen? Wo ich das bestätigen soll?",
+                "Link zeigen. Wo ich das bestätigen soll.",
+            ),
+        ] {
+            assert!(loses_words(raw, bad, CleanupLevel::Light), "{raw}");
+        }
+        for (raw, good) in [
+            ("ähm gib mir mal den Log In bitte", "Gib mir den Login bitte."),
+            ("Äh, also ich ich glaube das passt so.", "Ich glaube, das passt."),
+            (
+                "ähm also wir treffen uns am Dienstag ne warte am Mittwoch um zehn",
+                "Wir treffen uns am Mittwoch um zehn.",
+            ),
+            (
+                "der pool request ist fertig also äh der hat noch einen Bug nee zwei Bugs",
+                "Der Pull Request ist fertig, der hat noch zwei Bugs.",
+            ),
+            ("so um can you send me the the slides", "Can you send me the slides?"),
+        ] {
+            assert!(!loses_words(raw, good, CleanupLevel::Light), "{raw}");
+        }
+    }
+
+    #[test]
+    fn short_recordings_get_a_short_prompt() {
+        let terms = dict(&["Onda", "Tauri"]);
+        let prompt = |s| {
+            let recent = Some("Test 1-2-3 Test 1-2-3");
+            stt_prompt_for(s, DictationLanguage::Auto, AppTone::Technical, &terms, recent)
+        };
+        assert_eq!(prompt(0.76), None);
+        assert_eq!(prompt(2.0).as_deref(), Some("Begriffe: Onda, Tauri."));
+        assert!(prompt(6.0).unwrap().ends_with("Test 1-2-3 Test 1-2-3"));
+        let wav = crate::dsp::encode_wav_16k(&vec![0.0; 24_000]).unwrap();
+        assert!((wav_seconds(&wav) - 1.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_repeated_prompt_is_recognized() {
+        let prompt = "Begriffe: Onda, Tauri. Test 1-2-3 Test 1-2-3";
+        assert!(echoes_prompt("Onda, Tauri.", prompt));
+        assert!(echoes_prompt("Test 1-2-3 Test 1-2-3", prompt));
+        assert!(!echoes_prompt("Onda", prompt), "a single term may be all that was said");
+        assert!(!echoes_prompt("Onda läuft mit Tauri.", prompt));
+        assert!(!echoes_prompt("", prompt));
+    }
+
+    #[test]
+    fn subtitle_credits_go_and_ordinary_sentences_stay() {
+        for credit in ["Subtitles by the Amara.org community", "Untertitelung des ZDF für funk, 2017"] {
+            assert_eq!(sanitize_whisper_text(credit), "");
+        }
+        assert_eq!(
+            sanitize_whisper_text("Mach das so weit. Subtitles by the Amara.org community"),
+            "Mach das so weit."
+        );
+        for keep in ["Die Untertitel vom ZDF sind gut.", "Schreib Subtitles by the Amara.org community drunter."] {
+            assert_eq!(sanitize_whisper_text(keep), keep);
+        }
     }
 
     #[test]

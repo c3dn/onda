@@ -1,4 +1,5 @@
 mod audio;
+mod children;
 mod commands;
 mod context;
 mod dictation;
@@ -101,6 +102,8 @@ fn resolve_app_data_dir() -> std::path::PathBuf {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    children::put_app_first();
+
     // Initialize and register AppState BEFORE creating any WebView windows so
     // frontend IPC calls on initial mount can NEVER race with `.manage()`.
     let data_dir = resolve_app_data_dir();

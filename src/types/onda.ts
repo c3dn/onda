@@ -289,6 +289,14 @@ export interface MeetingInfo {
   tldr: string;
 }
 
+/** A passage that is still being spoken. An empty text takes the last one back. */
+export interface MeetingLive {
+  id: string;
+  speaker: MeetingSpeaker;
+  startMs: number;
+  text: string;
+}
+
 export interface MeetingLevels {
   id: string;
   me: number;

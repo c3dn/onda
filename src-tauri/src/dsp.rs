@@ -191,6 +191,31 @@ pub fn is_silent(samples: &[f32], rate: u32) -> bool {
     s.speech < 0.004 && s.speech < s.noise * 1.8
 }
 
+/// Position after the last sound that clearly stands out, in samples. `None` without any.
+pub fn speech_end(samples: &[f32], rate: u32) -> Option<usize> {
+    let window = (rate as usize * 30 / 1000).max(1);
+    let stats = level_stats(samples, rate);
+    let threshold = (stats.speech * 0.12)
+        .max((stats.noise * 1.6).min(stats.speech * 0.5))
+        .max(0.0012);
+    let last = samples.chunks(window).rposition(|w| rms(w) >= threshold)?;
+    Some(((last + 1) * window).min(samples.len()))
+}
+
+/// True when `samples[pause..]` only continues the pause that `samples[..pause]` ends with. The
+/// click of a released key does not count as sound, a quietly spoken word does.
+pub fn pause_goes_on(samples: &[f32], pause: usize, rate: u32) -> bool {
+    const WORD_MS: usize = 120;
+    let window = (rate as usize * 30 / 1000).max(1);
+    let (before, after) = samples.split_at(pause.min(samples.len()));
+    let background = rms(&before[before.len().saturating_sub(window * 5)..]);
+    let threshold = (background * 2.5)
+        .min(level_stats(before, rate).speech * 0.15)
+        .max(0.0012);
+    let loud = after.chunks(window).filter(|w| rms(w) > threshold).count();
+    loud * 30 < WORD_MS
+}
+
 /// Raises quiet recordings towards a normal speech level. Never lowers the level and never clips.
 pub fn normalize_speech(samples: &mut [f32], rate: u32) {
     const TARGET: f32 = 0.10;
@@ -379,6 +404,28 @@ mod tests {
         let mut same = loud.clone();
         normalize_speech(&mut same, 16_000);
         assert_eq!(loud, same);
+    }
+
+    #[test]
+    fn the_end_of_speech_is_found_and_a_key_click_is_not_speech() {
+        let rate = 16_000;
+        let mut s = tone(rate, 200.0, 1.0, 0.3);
+        s.extend(tone(rate, 50.0, 0.3, 0.002));
+        let end = speech_end(&s, rate).expect("speech");
+        assert!((15_800..=16_600).contains(&end), "{end}");
+        let pause = s.len();
+
+        let mut click = s.clone();
+        click.extend(tone(rate, 50.0, 0.1, 0.002));
+        click.extend(tone(rate, 900.0, 0.04, 0.2));
+        click.extend(tone(rate, 50.0, 0.1, 0.002));
+        assert!(pause_goes_on(&click, pause, rate));
+
+        let mut word = s.clone();
+        word.extend(tone(rate, 200.0, 0.2, 0.05));
+        assert!(!pause_goes_on(&word, pause, rate), "a quiet word is lost");
+        assert!(pause_goes_on(&s, pause, rate));
+        assert_eq!(speech_end(&[0.0; 4_000], rate), None);
     }
 
     #[test]
