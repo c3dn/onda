@@ -8,9 +8,9 @@ use crate::audio::{open_capture, prepare_wav, Capture, CaptureSource, DeviceCach
 use crate::commands::AppState;
 use crate::dsp::{find_split, resample_to_16k, rms, STT_RATE};
 use crate::llm::{self, Backend, ChatRequest};
-use crate::pipeline::transcribe_wav_with_context;
+use crate::pipeline::{lower_words, transcribe_wav_with_context};
 use crate::store::{read_json, write_json};
-use crate::types::{AppTone, CleanupProvider, OndaConfig};
+use crate::types::{AppTone, CleanupProvider, GpuBackend, OndaConfig, SttProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -156,6 +156,16 @@ struct Levels {
     me: f32,
     others: f32,
     elapsed_ms: u64,
+}
+
+/// A passage that is still being spoken. An empty text takes the last one back.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Live {
+    id: String,
+    speaker: Speaker,
+    start_ms: u64,
+    text: String,
 }
 
 struct Active {
@@ -353,6 +363,13 @@ struct Piece {
     samples: Vec<f32>,
 }
 
+/// The newest unfinished passage of each side. Only the latest state matters, so a slow computer
+/// skips some of them instead of falling behind.
+type Drafts = Arc<Mutex<Vec<Piece>>>;
+
+/// How often an unfinished passage is handed over, and how much has to be new.
+const DRAFT_EVERY: Duration = Duration::from_millis(400);
+
 impl Piece {
     fn times(&self) -> (u64, u64) {
         let ms = |n: usize| n as u64 * 1000 / RATE as u64;
@@ -395,13 +412,16 @@ async fn start_recording(
     std::fs::create_dir_all(&folder).map_err(|e| format!("Ordner nicht anlegbar: {e}"))?;
 
     let (pieces_tx, pieces_rx) = tokio_mpsc::unbounded_channel();
+    // Services bill every request, and without a graphics card there is no time for drafts.
+    let with_drafts = cfg.stt_provider == SttProvider::Local && cfg.gpu_backend != GpuBackend::Cpu;
+    let drafts: Option<Drafts> = with_drafts.then(Drafts::default);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     {
         let (app, id, folder) = (app.clone(), id.to_string(), folder.clone());
-        let mic = cfg.microphone_name.clone();
+        let (mic, drafts) = (cfg.microphone_name.clone(), drafts.clone());
         std::thread::Builder::new()
             .name("onda-meeting".into())
-            .spawn(move || record(app, id, folder, mic, stop, pieces_tx, ready_tx))
+            .spawn(move || record(app, id, folder, mic, stop, pieces_tx, drafts, ready_tx))
             .map_err(|e| e.to_string())?;
     }
     let system_problem = ready_rx
@@ -429,7 +449,7 @@ async fn start_recording(
 
     let (app, state, id) = (app.clone(), state.clone(), id.to_string());
     tauri::async_runtime::spawn(async move {
-        transcribe_pieces(&app, &state, &id, &cfg, pieces_rx).await;
+        transcribe_pieces(&app, &state, &id, &cfg, pieces_rx, drafts).await;
         // The recorder has ended: `pieces_rx` only closes then.
         let busy = Busy::claim(&state, &id);
         *state.meetings.active.lock().unwrap() = None;
@@ -594,6 +614,7 @@ fn default_output_name() -> Option<String> {
 }
 
 /// Runs on its own thread, because audio streams must stay on the thread that opened them.
+#[allow(clippy::too_many_arguments)]
 fn record(
     app: AppHandle,
     id: String,
@@ -601,6 +622,7 @@ fn record(
     mic: Option<String>,
     stop: Arc<AtomicBool>,
     pieces: tokio_mpsc::UnboundedSender<Piece>,
+    drafts: Option<Drafts>,
     ready: tokio::sync::oneshot::Sender<Result<Option<String>, String>>,
 ) {
     let mut devices = DeviceCache::default();
@@ -634,6 +656,7 @@ fn record(
 
     let mut output = default_output_name();
     let mut last_level = Instant::now();
+    let mut last_draft = Instant::now();
     let mut last_check = Instant::now();
     let mut reopen: Vec<Speaker> = Vec::new();
     while !stop.load(Ordering::SeqCst) {
@@ -665,6 +688,18 @@ fn record(
                 elapsed_ms: begun.elapsed().as_millis() as u64,
             };
             let _ = app.emit("onda://meeting-level", levels);
+        }
+
+        if let Some(drafts) = drafts.as_ref().filter(|_| last_draft.elapsed() >= DRAFT_EVERY) {
+            last_draft = Instant::now();
+            for t in &mut tracks {
+                let speaker = t.speaker;
+                if let Some((start, samples)) = t.segmenter.draft() {
+                    let mut waiting = drafts.lock().unwrap();
+                    waiting.retain(|d| d.speaker != speaker);
+                    waiting.push(Piece { speaker, start, samples });
+                }
+            }
         }
 
         if last_check.elapsed() < Duration::from_secs(3) {
@@ -729,6 +764,8 @@ struct Segmenter {
     /// Start of the current passage and end of its last voiced frame.
     open: Option<(usize, usize)>,
     voiced: usize,
+    /// End of the last voiced frame that `draft` has already returned.
+    drafted: usize,
 }
 
 impl Segmenter {
@@ -793,6 +830,17 @@ impl Segmenter {
         self.voiced_in_a_row = 0;
         self.forget_before(end);
         enough.then_some((start, piece))
+    }
+
+    /// The current passage so far, if something was said since the last call.
+    fn draft(&mut self) -> Option<(usize, Vec<f32>)> {
+        let (start, last) = self.open?;
+        if self.voiced < Self::MIN_VOICED || last < self.drafted + Self::MIN_VOICED {
+            return None;
+        }
+        self.drafted = last;
+        let end = (last + Self::PREROLL).min(self.offset + self.buffer.len());
+        Some((start, self.buffer[start - self.offset..end - self.offset].to_vec()))
     }
 
     fn finish(&mut self) -> Option<(usize, Vec<f32>)> {
@@ -872,6 +920,43 @@ async fn transcribe_piece(
     Err(last_error)
 }
 
+/// Shows what somebody is saying before they have finished. Nothing of it is stored: the complete
+/// passage is transcribed again, because a model hears a whole sentence better than half of one.
+async fn show_draft(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    id: &str,
+    cfg: &OndaConfig,
+    draft: Piece,
+) {
+    let dictation_runs =
+        state.is_processing.load(Ordering::SeqCst) || state.is_recording.load(Ordering::SeqCst);
+    if dictation_runs || !state.engine.is_stt_ready(cfg) {
+        return;
+    }
+    let Ok(wav) = prepare_wav(&draft.samples, STT_RATE, false) else {
+        return;
+    };
+    let dictionary = state.store.get_dictionary();
+    let request =
+        transcribe_wav_with_context(wav, cfg, &dictionary, AppTone::Default, None, true);
+    if let Ok((text, _)) = request.await {
+        if !text.trim().is_empty() {
+            announce_live(app, id, draft.speaker, draft.times().0, text.trim());
+        }
+    }
+}
+
+fn announce_live(app: &AppHandle, id: &str, speaker: Speaker, start_ms: u64, text: &str) {
+    let live = Live {
+        id: id.to_string(),
+        speaker,
+        start_ms,
+        text: text.to_string(),
+    };
+    let _ = app.emit("onda://meeting-live", live);
+}
+
 /// Transcribes passages as they arrive, until the recorder is done.
 async fn transcribe_pieces(
     app: &AppHandle,
@@ -879,6 +964,7 @@ async fn transcribe_pieces(
     id: &str,
     cfg: &OndaConfig,
     mut pieces: tokio_mpsc::UnboundedReceiver<Piece>,
+    drafts: Option<Drafts>,
 ) {
     let begun = Instant::now();
     {
@@ -893,8 +979,11 @@ async fn transcribe_pieces(
     };
     let mut announced_end = false;
     let mut ended_at = None;
+    // Finished passages go first. After a draft the graphics card rests twice as long as it worked,
+    // so a meeting does not slow down everything else.
+    let mut next_draft = Instant::now();
     loop {
-        let piece = match tokio::time::timeout(Duration::from_millis(500), pieces.recv()).await {
+        let piece = match tokio::time::timeout(Duration::from_millis(100), pieces.recv()).await {
             Ok(Some(piece)) => Some(piece),
             Ok(None) => break,
             Err(_) => None,
@@ -904,9 +993,30 @@ async fn transcribe_pieces(
             ended_at = Some(begun.elapsed());
             set_status(app, state, id, MeetingStatus::Transcribing);
         }
-        let Some(piece) = piece else { continue };
+        let Some(piece) = piece else {
+            if announced_end || Instant::now() < next_draft {
+                continue;
+            }
+            let draft = drafts.as_ref().and_then(|d| {
+                let mut waiting = d.lock().unwrap();
+                (!waiting.is_empty()).then(|| waiting.remove(0))
+            });
+            if let Some(draft) = draft {
+                let started = Instant::now();
+                show_draft(app, state, id, cfg, draft).await;
+                next_draft = Instant::now() + started.elapsed() * 2;
+            }
+            continue;
+        };
+        if let Some(drafts) = &drafts {
+            // Drafts of this passage are out of date now.
+            let end = piece.start + piece.samples.len();
+            let mut waiting = drafts.lock().unwrap();
+            waiting.retain(|d| d.speaker != piece.speaker || d.start >= end);
+        }
         let result = transcribe_piece(app, state, cfg, &piece).await;
         store_result(app, state, id, &piece, result);
+        announce_live(app, id, piece.speaker, piece.times().0, "");
     }
     let duration = ended_at.unwrap_or_else(|| begun.elapsed());
     let _ = state.meetings.update(id, |m| {
@@ -948,14 +1058,6 @@ fn store_result(
     announce(app, state, id);
 }
 
-fn words(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
 /// Without headphones the microphone hears the loudspeaker, and everything the others say would
 /// appear twice. A passage from the microphone is dropped when nearly all of its words were played
 /// by the computer at the same time.
@@ -964,13 +1066,13 @@ fn remove_echo(segments: &mut Vec<Segment>) {
     let others: Vec<(u64, u64, Vec<String>)> = segments
         .iter()
         .filter(|s| s.speaker == Speaker::Others)
-        .map(|s| (s.start_ms, s.end_ms, words(&s.text)))
+        .map(|s| (s.start_ms, s.end_ms, lower_words(&s.text)))
         .collect();
     segments.retain(|s| {
         if s.speaker == Speaker::Others {
             return true;
         }
-        let mine = words(&s.text);
+        let mine = lower_words(&s.text);
         let mut played: Vec<&String> = others
             .iter()
             .filter(|(a, b, _)| *a < s.end_ms + SLACK_MS && s.start_ms < *b + SLACK_MS)
@@ -1345,7 +1447,7 @@ fn spoken_language(segments: &[Segment]) -> Option<&'static str> {
     ];
     let mut counts = [0usize; LANGUAGES.len()];
     let mut total = 0;
-    for word in segments.iter().flat_map(|s| words(&s.text)) {
+    for word in segments.iter().flat_map(|s| lower_words(&s.text)) {
         total += 1;
         for (count, (_, common)) in counts.iter_mut().zip(&LANGUAGES) {
             *count += usize::from(common.contains(&word.as_str()));
@@ -1386,7 +1488,7 @@ async fn write_summary(
 /// Writes the summary and stores it. The caller has marked the meeting as busy.
 async fn summarize_now(app: &AppHandle, state: &Arc<AppState>, id: &str) {
     let Ok(meeting) = state.meetings.get(id) else { return };
-    let spoken: usize = meeting.segments.iter().map(|s| words(&s.text).len()).sum();
+    let spoken: usize = meeting.segments.iter().map(|s| lower_words(&s.text).len()).sum();
     if spoken < 12 {
         let _ = state.meetings.update(id, |m| {
             m.status = MeetingStatus::Ready;
@@ -1560,6 +1662,24 @@ mod tests {
         for w in pieces.windows(2) {
             assert_eq!(w[0].0 + w[0].1.len(), w[1].0, "no gap and no overlap");
         }
+    }
+
+    #[test]
+    fn a_passage_can_be_read_before_it_ends() {
+        let mut s = Segmenter::default();
+        assert!(s.draft().is_none());
+        s.push(&silence(1.0));
+        assert!(s.push(&voice(1.0)).is_empty());
+        let (start, first) = s.draft().expect("somebody is speaking");
+        assert!(s.draft().is_none(), "nothing new was said");
+        s.push(&voice(1.0));
+        let (same, longer) = s.draft().expect("more was said");
+        assert_eq!(start, same);
+        assert!(longer.len() > first.len());
+        let done = s.push(&silence(3.0));
+        assert_eq!(done.len(), 1, "drafts must not change the passage itself");
+        assert_eq!(done[0].0, start);
+        assert!(s.draft().is_none());
     }
 
     #[test]
