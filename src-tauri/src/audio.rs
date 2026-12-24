@@ -1,6 +1,6 @@
 use crate::dsp::{
-    encode_wav_16k, find_split, is_silent, normalize_speech, resample_to_16k, split_all,
-    ChannelMixer,
+    encode_wav_16k, find_split, is_silent, normalize_speech, pause_goes_on, resample_to_16k,
+    speech_end, split_all, ChannelMixer,
 };
 use crate::types::AudioLevelPayload;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -17,6 +17,10 @@ const LIVE_CHUNK_MIN_S: f32 = 12.0;
 /// Speech models work on windows of about 30 s, so nothing longer is sent in one piece.
 const LIVE_CHUNK_MAX_S: f32 = 25.0;
 const FINAL_CHUNK_MAX_S: f32 = 28.0;
+/// Whoever is about to release the key stops talking first. A pause this long is worth a guess that
+/// the dictation is over.
+const DRAFT_PAUSE_S: f32 = 0.24;
+const DRAFT_MIN_S: f32 = 0.5;
 
 pub struct RecordedAudio {
     pub duration_ms: u64,
@@ -32,6 +36,13 @@ impl RecordedAudio {
             return 0.0;
         }
         self.raw_samples.len().saturating_sub(offset_samples) as f32 / self.sample_rate as f32
+    }
+
+    /// True when nothing was said after `end`, so a transcript of `start..end` is complete.
+    pub fn is_complete(&self, start: usize, end: usize) -> bool {
+        start < end
+            && end <= self.raw_samples.len()
+            && pause_goes_on(&self.raw_samples[start..], end - start, self.sample_rate)
     }
 
     /// Encodes everything from `offset_samples` on as 16 kHz WAV pieces that are cut at pauses.
@@ -113,25 +124,7 @@ impl AudioManager {
         offset_samples: usize,
         whisper_mode: bool,
     ) -> Option<(Vec<u8>, usize)> {
-        let (samples_arc, sample_rate) = {
-            let guard = self.active_capture.lock().ok()?;
-            let handle = guard.as_ref()?;
-            (handle.samples.clone(), handle.sample_rate)
-        };
-        if sample_rate == 0 {
-            return None;
-        }
-
-        // Copy only when there is enough to look at, and analyse outside the lock: the audio
-        // callback needs it too.
-        let pending = {
-            let guard = samples_arc.lock().ok()?;
-            let min = (LIVE_CHUNK_MIN_S * sample_rate as f32) as usize;
-            if guard.len() < offset_samples + min {
-                return None;
-            }
-            guard[offset_samples..].to_vec()
-        };
+        let (pending, sample_rate) = self.recorded_since(offset_samples, LIVE_CHUNK_MIN_S)?;
         let cut = find_split(&pending, sample_rate, LIVE_CHUNK_MIN_S, LIVE_CHUNK_MAX_S)?;
         if cut == 0 {
             return None;
@@ -142,6 +135,44 @@ impl AudioManager {
         }
         let wav = prepare_wav(chunk, sample_rate, whisper_mode).ok()?;
         Some((wav, offset_samples + cut))
+    }
+
+    /// Takes everything since `offset_samples` when the speaker pauses and has said something after
+    /// `heard_until`. Returns the WAV and the position it reaches to.
+    pub fn snapshot_at_pause(
+        &self,
+        offset_samples: usize,
+        heard_until: usize,
+        whisper_mode: bool,
+    ) -> Option<(Vec<u8>, usize)> {
+        let (pending, sample_rate) = self.recorded_since(offset_samples, DRAFT_MIN_S)?;
+        let end = speech_end(&pending, sample_rate)?;
+        let pause = (DRAFT_PAUSE_S * sample_rate as f32) as usize;
+        if offset_samples + end <= heard_until
+            || pending.len() - end < pause
+            || is_silent(&pending, sample_rate)
+        {
+            return None;
+        }
+        let wav = prepare_wav(&pending, sample_rate, whisper_mode).ok()?;
+        Some((wav, offset_samples + pending.len()))
+    }
+
+    /// Copies the running recording from `offset_samples` on, once that is at least `min_s` long.
+    /// It is analysed outside the lock, because the audio callback needs the lock too.
+    fn recorded_since(&self, offset_samples: usize, min_s: f32) -> Option<(Vec<f32>, u32)> {
+        let (samples, sample_rate) = {
+            let guard = self.active_capture.lock().ok()?;
+            let handle = guard.as_ref()?;
+            (handle.samples.clone(), handle.sample_rate)
+        };
+        if sample_rate == 0 {
+            return None;
+        }
+        let guard = samples.lock().ok()?;
+        let min = (min_s * sample_rate as f32) as usize;
+        (guard.len() >= offset_samples + min)
+            .then(|| (guard[offset_samples..].to_vec(), sample_rate))
     }
 
     pub fn list_microphones() -> Vec<String> {

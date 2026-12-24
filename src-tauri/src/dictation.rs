@@ -19,8 +19,8 @@ use crate::pipeline::{
 };
 use crate::sound::{play_cue, SoundCue};
 use crate::types::{
-    AppTone, CleanupProvider, DictationEntry, DictionaryTerm, HotkeyMode, OndaConfig, PillAction,
-    PillStatus, SttProvider,
+    AppTone, CleanupProvider, DictationEntry, DictionaryTerm, GpuBackend, HotkeyMode, OndaConfig,
+    PillAction, PillStatus, SttProvider,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -41,6 +41,9 @@ const MAX_MINUTES: u64 = 20;
 /// guess badly when they only hear one or two words.
 const SHORT_TAIL_S: f32 = 2.5;
 const RECENT_CONTEXT_WINDOW_SECS: i64 = 120;
+/// A computer that takes longer than this is too busy for drafts: one that turns out to be useless
+/// would hold up the real transcript.
+const DRAFT_BUDGET_MS: u64 = 900;
 
 type Reply<T> = Option<oneshot::Sender<Result<T, String>>>;
 
@@ -81,9 +84,24 @@ struct Segment {
 struct Progress {
     committed: usize,
     segments: Vec<Segment>,
+    draft: Option<Draft>,
 }
 
-/// Transcribes a long dictation piece by piece while it is still being spoken.
+/// The text of everything after the last finished piece, made during a pause. When nothing more is
+/// said, it is the result, and the user does not have to wait for it.
+struct Draft {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+/// What the live transcript works on next.
+enum Snapshot {
+    Piece(Vec<u8>, usize),
+    Draft(Vec<u8>, usize),
+}
+
+/// Transcribes a dictation while it is still being spoken.
 struct LiveTranscript {
     stop: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
@@ -422,7 +440,10 @@ fn start_live_transcript(state: &Arc<AppState>, session: &Session) -> LiveTransc
 
     let task = tauri::async_runtime::spawn(async move {
         let mut failures = 0;
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        // Services bill every request, and without a graphics card a draft takes too long.
+        let mut drafts =
+            cfg.stt_provider == SttProvider::Local && cfg.gpu_backend != GpuBackend::Cpu;
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
@@ -432,19 +453,30 @@ fn start_live_transcript(state: &Arc<AppState>, session: &Session) -> LiveTransc
             if !state.engine.is_stt_ready(&cfg) {
                 continue;
             }
-            let (start, said) = {
+            let (start, said, heard_until) = {
                 let p = shared.lock().unwrap();
-                (p.committed, spoken(&p.segments))
+                let heard_until = p.draft.as_ref().map_or(p.committed, |d| d.end);
+                (p.committed, spoken(&p.segments), heard_until)
             };
             let audio = state.audio.clone();
             let whisper_mode = cfg.whisper_mode;
             // Cutting and resampling half a minute of audio is too much for an async worker.
-            let chunk = tokio::task::spawn_blocking(move || {
-                audio.snapshot_wav_since(start, whisper_mode)
+            let snapshot = tokio::task::spawn_blocking(move || {
+                if let Some((wav, next)) = audio.snapshot_wav_since(start, whisper_mode) {
+                    return Some(Snapshot::Piece(wav, next));
+                }
+                let (wav, end) = drafts
+                    .then(|| audio.snapshot_at_pause(start, heard_until, whisper_mode))
+                    .flatten()?;
+                Some(Snapshot::Draft(wav, end))
             })
             .await
             .unwrap_or(None);
-            let Some((wav, next)) = chunk else { continue };
+            let (wav, next, is_draft) = match snapshot {
+                None => continue,
+                Some(Snapshot::Piece(wav, next)) => (wav, next, false),
+                Some(Snapshot::Draft(wav, end)) => (wav, end, true),
+            };
             if wav.is_empty() {
                 shared.lock().unwrap().committed = next;
                 continue;
@@ -460,13 +492,24 @@ fn start_live_transcript(state: &Arc<AppState>, session: &Session) -> LiveTransc
                 &dictionary,
                 tone,
                 context.as_deref(),
-                true,
+                // A draft may become the final text, so it gets the same care.
+                !is_draft,
             )
             .await
             {
+                Ok((text, ms)) if is_draft => {
+                    failures = 0;
+                    drafts = ms <= DRAFT_BUDGET_MS;
+                    shared.lock().unwrap().draft = Some(Draft {
+                        start,
+                        end: next,
+                        text,
+                    });
+                }
                 Ok((text, _)) => {
                     failures = 0;
                     let mut p = shared.lock().unwrap();
+                    p.draft = None;
                     if !text.trim().is_empty() {
                         p.segments.push(Segment { start, text });
                     }
@@ -632,6 +675,13 @@ async fn transcribe(session: &Session, audio: &RecordedAudio, progress: &Progres
     let cfg = &session.config;
     let mut texts: Vec<String> = progress.segments.iter().map(|s| s.text.clone()).collect();
     let mut from = progress.committed;
+    let short_rest = !texts.is_empty() && audio.seconds_since(from) < SHORT_TAIL_S;
+    if let Some(draft) = progress.draft.as_ref().filter(|d| {
+        !short_rest && !d.text.trim().is_empty() && audio.is_complete(from, d.end) && d.start == from
+    }) {
+        texts.push(draft.text.clone());
+        return Ok((join_streaming_segments(&texts), 0));
+    }
     let mut wavs = audio.wavs_since(from, cfg.whisper_mode)?;
     if !wavs.is_empty() && audio.seconds_since(from) < SHORT_TAIL_S {
         if let Some(last) = progress.segments.last() {
